@@ -150,9 +150,10 @@ For release specific notes visit the [ClusterCockpit Documentation](https://clus
   do, instead of counting each shared job as a node. Per-group counts are not
   additive: a node shared by two users counts for both. For a time range the
   value is the node footprint, not the sum of node allocations. The count reads
-  the `resources` of every matched job, so requesting `totalNodes` over large
-  unbounded job sets is slow (about 80 s for 2.7 million jobs). Sorting by
-  `TOTALNODES` still works.
+  the `resources` of every matched job. For running jobs, as the status page
+  queries them, this takes about 10 ms per query on a cluster with 2,400 running
+  jobs. Large unbounded job sets are slow (about 80 s for 2.7 million jobs).
+  Sorting by `TOTALNODES` still works.
 
 ### New features
 
