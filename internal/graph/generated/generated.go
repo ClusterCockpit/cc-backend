@@ -2854,7 +2854,7 @@ type JobsStatistics {
   runningJobs: Int! # Number of running jobs
   shortJobs: Int! # Number of jobs with a duration of less than config'd ShortRunningJobsDuration
   totalWalltime: Int! # Sum of the duration of all matched jobs in hours
-  totalNodes: Int! # Sum of the nodes of all matched jobs
+  totalNodes: Int! # Number of distinct nodes used by the matched jobs, shared nodes count once (per group); costly on large unbounded job sets
   totalNodeHours: Int! # Sum of the node hours of all matched jobs
   totalCores: Int! # Sum of the cores of all matched jobs
   totalCoreHours: Int! # Sum of the core hours of all matched jobs

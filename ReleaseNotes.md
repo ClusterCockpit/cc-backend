@@ -142,6 +142,18 @@ For release specific notes visit the [ClusterCockpit Documentation](https://clus
   jobs only (live values) or on finished jobs only (persisted values). A query
   that combines `running` with other states is rejected with an error. A query
   without a state filter is answered for finished jobs only.
+- **`jobsStatistics.totalNodes` counts distinct nodes (changed API semantics)**:
+  `totalNodes` was the sum of `numNodes` over the matched jobs, so a node running
+  several shared jobs was counted once per job. It is now the number of distinct
+  nodes the matched jobs ran on, counted once per group. The "Top Users/Projects:
+  Nodes" pies on the status page now count nodes the way the allocated-nodes bars
+  do, instead of counting each shared job as a node. Per-group counts are not
+  additive: a node shared by two users counts for both. For a time range the
+  value is the node footprint, not the sum of node allocations. The count reads
+  the `resources` of every matched job. For running jobs, as the status page
+  queries them, this takes about 10 ms per query on a cluster with 2,400 running
+  jobs. Large unbounded job sets are slow (about 80 s for 2.7 million jobs).
+  Sorting by `TOTALNODES` still works.
 
 ### New features
 
@@ -215,6 +227,8 @@ For release specific notes visit the [ClusterCockpit Documentation](https://clus
   instead of overflowing.
 - **OIDC login session handling**: Fixed session handling on the OIDC login
   route.
+- **Ungrouped job statistics**: `jobsStatistics` without `groupBy` returned 0 for
+  `totalNodes`, `totalCores` and `totalAccs`.
 
 ### Dependencies
 

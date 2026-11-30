@@ -46,6 +46,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/ClusterCockpit/cc-backend/internal/config"
@@ -71,7 +72,9 @@ var groupBy2column = map[model.Aggregate]string{
 
 // sortBy2column maps GraphQL SortByAggregate enum values to their corresponding computed column names.
 // Used by JobsStatsGrouped to translate sort preferences into SQL ORDER BY clauses.
-// Column names match the AS aliases used in buildStatsQuery.
+// Column names match the AS aliases used in buildStatsQuery, except TOTALNODES: its alias lives in
+// buildDistinctNodesQuery, so JobsStatsGrouped sorts by it in memory and never puts it in ORDER BY.
+// The entry stays so the map covers every enum value.
 var sortBy2column = map[model.SortByAggregate]string{
 	model.SortByAggregateTotaljobs:      "totalJobs",
 	model.SortByAggregateTotalusers:     "totalUsers",
@@ -149,7 +152,7 @@ func (r *JobRepository) buildStatsQuery(
 	durationExpr := fmt.Sprintf(`(CASE WHEN job.job_state = 'running' THEN %d - job.start_time ELSE job.duration END)`, now)
 
 	// Build column list
-	columns := make([]string, 0, 14)
+	columns := make([]string, 0, 13)
 
 	if col != "" {
 		columns = append(columns, col)
@@ -169,11 +172,7 @@ func (r *JobRepository) buildStatsQuery(
 		columns = append(columns, "0 as totalWalltime")
 	}
 
-	if need("totalNodes") {
-		columns = append(columns, `CAST(SUM(job.num_nodes) as int) as totalNodes`)
-	} else {
-		columns = append(columns, "0 as totalNodes")
-	}
+	// totalNodes is not a column here: it counts distinct nodes, see buildDistinctNodesQuery.
 
 	if need("totalNodeHours") {
 		columns = append(columns, fmt.Sprintf(`CAST(ROUND(SUM(%s * job.num_nodes) / 3600) as int) as totalNodeHours`, durationExpr))
@@ -229,6 +228,90 @@ func (r *JobRepository) buildStatsQuery(
 	return query
 }
 
+// buildDistinctNodesQuery constructs a SQL query counting the distinct nodes (cluster and
+// hostname from job.resources) used by the matching jobs, grouped by col if it is not empty.
+//
+// A node used by several matching jobs counts once per group: jobs sharing a node, and in a
+// time range also jobs that ran on the same node one after another. This has to be a query of
+// its own, because joining json_each fans out one row per host and would break the COUNT and
+// SUM aggregates of buildStatsQuery. It reads job.resources for every matching job, which no
+// index covers, so it is costly on large unbounded job sets.
+func (r *JobRepository) buildDistinctNodesQuery(filter []*model.JobFilter, col string) sq.SelectBuilder {
+	countExpr := `COUNT(DISTINCT job.cluster || ':' || json_extract(jr.value, '$.hostname')) as totalNodes`
+
+	var query sq.SelectBuilder
+	if col != "" {
+		query = sq.Select(col, countExpr).From("job").Join("json_each(job.resources) AS jr").GroupBy(col)
+	} else {
+		query = sq.Select(countExpr).From("job").Join("json_each(job.resources) AS jr")
+	}
+
+	for _, f := range filter {
+		query = BuildWhereClause(f, query)
+	}
+
+	return query
+}
+
+// addDistinctNodes sets TotalNodes on stats to the number of distinct nodes used by the
+// matching jobs, matched by group ID when col is set and as one total otherwise.
+// The filter must already be routed through RouteFootprintQuery.
+func (r *JobRepository) addDistinctNodes(
+	ctx context.Context,
+	filter []*model.JobFilter,
+	col string,
+	stats []*model.JobsStatistics,
+) error {
+	start := time.Now()
+	query, err := SecurityCheck(ctx, r.buildDistinctNodesQuery(filter, col))
+	if err != nil {
+		return err
+	}
+
+	if col == "" {
+		var cnt sql.NullInt64
+		if err := query.RunWith(r.DB).QueryRowContext(ctx).Scan(&cnt); err != nil {
+			cclog.Warn("Error while querying DB for distinct node count")
+			return err
+		}
+		for _, s := range stats {
+			s.TotalNodes = int(cnt.Int64)
+		}
+		cclog.Debugf("Timer addDistinctNodes %s", time.Since(start))
+		return nil
+	}
+
+	rows, err := query.RunWith(r.DB).QueryContext(ctx)
+	if err != nil {
+		cclog.Warn("Error while querying DB for distinct node counts")
+		return err
+	}
+	defer rows.Close()
+
+	counts := make(map[string]int, len(stats))
+	for rows.Next() {
+		var id sql.NullString
+		var cnt sql.NullInt64
+		if err := rows.Scan(&id, &cnt); err != nil {
+			cclog.Warn("Error while scanning distinct node count rows")
+			return err
+		}
+		if id.Valid {
+			counts[id.String] = int(cnt.Int64)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	for _, s := range stats {
+		s.TotalNodes = counts[s.ID]
+	}
+
+	cclog.Debugf("Timer addDistinctNodes %s", time.Since(start))
+	return nil
+}
+
 // JobsStatsGrouped computes job statistics grouped by a dimension (user, project, cluster, or subcluster).
 // Only columns listed in reqFields are computed; others return 0. User display names are looked up
 // in a separate lightweight query to avoid JOIN overhead on the main aggregation.
@@ -253,11 +336,13 @@ func (r *JobRepository) JobsStatsGrouped(
 		return nil, err
 	}
 
-	if sortBy != nil {
-		sortBy := sortBy2column[*sortBy]
-		query = query.OrderBy(fmt.Sprintf("%s DESC", sortBy))
+	// totalNodes comes from a separate query, so sorting by it, and the paging that
+	// depends on that order, has to happen in memory after the merge.
+	sortNodesInMemory := sortBy != nil && *sortBy == model.SortByAggregateTotalnodes
+	if sortBy != nil && !sortNodesInMemory {
+		query = query.OrderBy(fmt.Sprintf("%s DESC", sortBy2column[*sortBy]))
 	}
-	if page != nil && page.ItemsPerPage != -1 {
+	if page != nil && page.ItemsPerPage != -1 && !sortNodesInMemory {
 		limit := uint64(page.ItemsPerPage)
 		query = query.Offset((uint64(page.Page) - 1) * limit).Limit(limit)
 	}
@@ -273,8 +358,8 @@ func (r *JobRepository) JobsStatsGrouped(
 
 	for rows.Next() {
 		var id sql.NullString
-		var jobs, users, walltime, nodes, nodeHours, cores, coreHours, accs, accHours, runningJobs, shortJobs sql.NullInt64
-		if err := rows.Scan(&id, &jobs, &users, &walltime, &nodes, &nodeHours, &cores, &coreHours, &accs, &accHours, &runningJobs, &shortJobs); err != nil {
+		var jobs, users, walltime, nodeHours, cores, coreHours, accs, accHours, runningJobs, shortJobs sql.NullInt64
+		if err := rows.Scan(&id, &jobs, &users, &walltime, &nodeHours, &cores, &coreHours, &accs, &accHours, &runningJobs, &shortJobs); err != nil {
 			cclog.Warnf("Error while scanning rows: %s", err.Error())
 			return nil, err
 		}
@@ -286,7 +371,6 @@ func (r *JobRepository) JobsStatsGrouped(
 					TotalJobs:      int(jobs.Int64),
 					TotalUsers:     int(users.Int64),
 					TotalWalltime:  int(walltime.Int64),
-					TotalNodes:     int(nodes.Int64),
 					TotalNodeHours: int(nodeHours.Int64),
 					TotalCores:     int(cores.Int64),
 					TotalCoreHours: int(coreHours.Int64),
@@ -300,6 +384,23 @@ func (r *JobRepository) JobsStatsGrouped(
 
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+
+	if reqFields == nil || reqFields["totalNodes"] || sortNodesInMemory {
+		if err := r.addDistinctNodes(ctx, filter, col, stats); err != nil {
+			return nil, err
+		}
+	}
+
+	if sortNodesInMemory {
+		slices.SortStableFunc(stats, func(a, b *model.JobsStatistics) int {
+			return b.TotalNodes - a.TotalNodes // descending
+		})
+		if page != nil && page.ItemsPerPage != -1 {
+			start := min(max((page.Page-1)*page.ItemsPerPage, 0), len(stats))
+			end := min(start+page.ItemsPerPage, len(stats))
+			stats = stats[start:end]
+		}
 	}
 
 	// Post-query name lookup for user grouping (avoids LEFT JOIN on aggregation query)
@@ -345,6 +446,7 @@ func (r *JobRepository) JobsStatsGrouped(
 //
 // Returns a single-element slice containing aggregate statistics:
 //   - totalJobs, totalUsers, totalWalltime
+//   - totalNodes (distinct nodes, see buildDistinctNodesQuery), totalCores, totalAccs
 //   - totalNodeHours, totalCoreHours, totalAccHours
 //
 // Unlike JobsStatsGrouped, this returns overall totals without breaking down by dimension.
@@ -369,8 +471,8 @@ func (r *JobRepository) JobsStats(
 	row := query.RunWith(r.DB).QueryRowContext(ctx)
 	stats := make([]*model.JobsStatistics, 0, 1)
 
-	var jobs, users, walltime, nodes, nodeHours, cores, coreHours, accs, accHours, runningJobs, shortJobs sql.NullInt64
-	if err := row.Scan(&jobs, &users, &walltime, &nodes, &nodeHours, &cores, &coreHours, &accs, &accHours, &runningJobs, &shortJobs); err != nil {
+	var jobs, users, walltime, nodeHours, cores, coreHours, accs, accHours, runningJobs, shortJobs sql.NullInt64
+	if err := row.Scan(&jobs, &users, &walltime, &nodeHours, &cores, &coreHours, &accs, &accHours, &runningJobs, &shortJobs); err != nil {
 		cclog.Warnf("Error scanning job statistics row: %v", err)
 		return nil, err
 	}
@@ -393,11 +495,19 @@ func (r *JobRepository) JobsStats(
 				TotalUsers:     int(users.Int64),
 				TotalWalltime:  int(walltime.Int64),
 				TotalNodeHours: totalNodeHours,
+				TotalCores:     int(cores.Int64),
 				TotalCoreHours: totalCoreHours,
+				TotalAccs:      int(accs.Int64),
 				TotalAccHours:  totalAccHours,
 				RunningJobs:    int(runningJobs.Int64),
 				ShortJobs:      int(shortJobs.Int64),
 			})
+	}
+
+	if reqFields == nil || reqFields["totalNodes"] {
+		if err := r.addDistinctNodes(ctx, filter, "", stats); err != nil {
+			return nil, err
+		}
 	}
 
 	cclog.Debugf("Timer JobStats %s", time.Since(start))

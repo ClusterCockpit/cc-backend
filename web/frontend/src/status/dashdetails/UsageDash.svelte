@@ -360,7 +360,14 @@
     </Col>
     <Col xs="6" md="3" lg="2" class="p-2">
       <div bind:clientWidth={colWidthNodes}>
-        <h4 class="text-center">Top Users: Nodes</h4>
+        <h4 class="text-center">
+          Top Users: Nodes
+          <Icon id="{canvasPrefix}-nodes-users-info" style="cursor:help;" size="sm" name="info-circle"/>
+        </h4>
+        <Tooltip target={`${canvasPrefix}-nodes-users-info`} placement="top">
+          A node shared by several users counts once for each of them, so the list totals can
+          exceed the number of allocated nodes.
+        </Tooltip>
         <Pie
           {useAltColors}
           canvasId="{canvasPrefix}-hpcpie-nodes-users"
@@ -410,7 +417,14 @@
     </Col>
 
     <Col xs="6" md="3" lg="2" class="p-2">
-      <h4 class="text-center">Top Projects: Nodes</h4>
+      <h4 class="text-center">
+        Top Projects: Nodes
+        <Icon id="{canvasPrefix}-nodes-projects-info" style="cursor:help;" size="sm" name="info-circle"/>
+      </h4>
+      <Tooltip target={`${canvasPrefix}-nodes-projects-info`} placement="top">
+        A node shared by several projects counts once for each of them, so the list totals can
+        exceed the number of allocated nodes.
+      </Tooltip>
       <Pie
         {useAltColors}
         canvasId="{canvasPrefix}-hpcpie-nodes-projects"
