@@ -150,7 +150,7 @@
           name
           count
         }
-        # totalNodes includes multiples if shared jobs: Info-Card Data
+        # Info-Card Data: jobs, users, cores and accs; nodes come from allocatedNodes
         jobsStatistics(
           filter: $jobFilter
           page: $paging

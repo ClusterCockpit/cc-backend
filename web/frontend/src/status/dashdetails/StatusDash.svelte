@@ -159,7 +159,7 @@
             schedulerState
           }
         }
-        # totalNodes includes multiples if shared jobs
+        # Jobs, users, cores and accs per subcluster; nodes come from allocatedNodes
         jobsStatistics(
           filter: $jobFilter
           page: $paging
