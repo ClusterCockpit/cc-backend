@@ -159,6 +159,15 @@ For release specific notes visit the [ClusterCockpit Documentation](https://clus
   `session-issuer`. Keep it as `cookie-issuer` as well if cookie login uses
   that issuer too.
 
+### Security fixes
+
+- **Managers resolved users outside their projects**: GraphQL `user()` and the
+  `/monitoring/user/<id>` page returned name and email for any username. The
+  search bar resolved any real name to a username and confirmed whether any
+  username or project had jobs. Managers now resolve only themselves and users
+  with jobs in their projects, as for job data. An out-of-scope user looks the
+  same as an unknown one.
+
 ### New features
 
 - **Issuer and audience checks for JWT logins**: `jwts.session-issuer` and
@@ -209,6 +218,10 @@ For release specific notes visit the [ClusterCockpit Documentation](https://clus
 
 ### Bug fixes
 
+- **`name:` search**: The explicit `name:<term>` search queried the renamed
+  `user` table and never matched. It now finds users by real name (scoped for
+  managers), escapes the usernames in the redirect, and answers an empty term
+  with "Empty search".
 - **Footprint minimum**: The `min` footprint statistic of running jobs was always
   0 or less, because the per-node fold started at 0.
 - **Subcluster footprint statistic**: A subcluster-specific footprint statistic
