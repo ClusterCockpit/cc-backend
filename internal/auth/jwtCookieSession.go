@@ -137,7 +137,7 @@ func (ja *JWTCookieSessionAuthenticator) Login(
 
 	unverified, _, perr := parser.ParseUnverified(rawtoken, jwt.MapClaims{})
 	if perr != nil {
-		cclog.Warnf("JWT cookie session: error while parsing unverified token: %s", err.Error())
+		cclog.Warnf("JWT cookie session: error while parsing unverified token: %s", perr.Error())
 		return nil, perr
 	}
 	issuer, _ := unverified.Claims.(jwt.MapClaims)["iss"].(string)
