@@ -524,6 +524,30 @@ func GetUserFromContext(ctx context.Context) *schema.User {
 	return x.(*schema.User)
 }
 
+// managerUserScope limits the hpc_user rows a manager may resolve to the
+// manager themself and to users with at least one job in a managed project.
+// It mirrors the job scope SecurityCheckWithUser applies to managers.
+func managerUserScope(user *schema.User) sq.Sqlizer {
+	self := sq.Eq{"hpc_user.username": user.Username}
+	if len(user.Projects) == 0 {
+		return self
+	}
+
+	projects := make([]any, len(user.Projects))
+	for i, p := range user.Projects {
+		projects[i] = p
+	}
+	return sq.Or{
+		self,
+		sq.Expr("EXISTS (SELECT 1 FROM job WHERE job.hpc_user = hpc_user.username AND job.project IN ("+
+			sq.Placeholders(len(projects))+"))", projects...),
+	}
+}
+
+// FetchUserInCtx returns name and email of username as visible to the user in
+// ctx. Users without an elevated role may only fetch themselves. Managers may
+// fetch themselves and users with jobs in their projects; any other username
+// yields (nil, nil), the same answer as an unknown user.
 func (r *UserRepository) FetchUserInCtx(ctx context.Context, username string) (*model.User, error) {
 	me := GetUserFromContext(ctx)
 	if me != nil && me.Username != username &&
@@ -531,10 +555,15 @@ func (r *UserRepository) FetchUserInCtx(ctx context.Context, username string) (*
 		return nil, errors.New("forbidden")
 	}
 
+	query := sq.Select("name", "email").From("hpc_user").Where("hpc_user.username = ?", username)
+	if me != nil && me.Username != username &&
+		me.HasNotRoles([]schema.Role{schema.RoleAdmin, schema.RoleSupport}) {
+		query = query.Where(managerUserScope(me))
+	}
+
 	user := &model.User{Username: username}
 	var name, email sql.NullString
-	if err := sq.Select("name", "email").From("hpc_user").Where("hpc_user.username = ?", username).
-		RunWith(r.DB).QueryRow().Scan(&name, &email); err != nil {
+	if err := query.RunWith(r.DB).QueryRow().Scan(&name, &email); err != nil {
 		if err == sql.ErrNoRows {
 			/* This warning will be logged *often* for non-local users, i.e. users mentioned only in job-table or archive, */
 			/* since FetchUser will be called to retrieve full name and mail for every job in query/list									 */
