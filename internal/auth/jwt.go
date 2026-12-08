@@ -33,8 +33,25 @@ type JWTAuthConfig struct {
 	// Ignore user roles defined in JWTs ('roles' claim), get them from db.
 	ValidateUser bool `json:"validate-user"`
 
-	// Specifies which issuer should be accepted when validating external JWTs ('iss' claim)
+	// Deprecated: use CookieIssuer. Still accepted so that existing
+	// configurations load; used as cookie-issuer when that key is unset.
 	TrustedIssuer string `json:"trusted-issuer"`
+
+	// Issuer ('iss' claim) of externally generated JWTs accepted by the cookie
+	// session authenticator. Selects the cross-login public key; required for
+	// cookie login.
+	CookieIssuer string `json:"cookie-issuer"`
+
+	// If set, externally generated cookie JWTs (iss == cookie-issuer) must list
+	// this value in their 'aud' claim.
+	CookieAudience string `json:"cookie-audience"`
+
+	// If set, session login tokens (/jwt-login) must carry this 'iss' claim.
+	SessionIssuer string `json:"session-issuer"`
+
+	// If set, session login tokens (/jwt-login) must list this value in their
+	// 'aud' claim.
+	SessionAudience string `json:"session-audience"`
 
 	// Should an non-existent user be added to the DB based on the information in the token
 	SyncUserOnLogin bool `json:"sync-user-on-login"`

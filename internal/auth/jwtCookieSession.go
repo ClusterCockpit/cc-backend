@@ -83,9 +83,13 @@ func (ja *JWTCookieSessionAuthenticator) Init() error {
 		if !Keys.JwtConfig.ValidateUser {
 			cclog.Info("forceJWTValidationViaDatabase not set to true: CC will accept users and roles defined in JWTs regardless of its own database!")
 		}
-		if Keys.JwtConfig.TrustedIssuer == "" {
-			cclog.Info("trustedExternalIssuer for JWTs not configured (cross login via JWT cookie will fail)")
-			return errors.New("trustedExternalIssuer for JWTs not configured (cross login via JWT cookie will fail)")
+		if err := resolveCookieIssuer(Keys.JwtConfig); err != nil {
+			cclog.Warn(err.Error())
+			return err
+		}
+		if Keys.JwtConfig.CookieIssuer == "" {
+			cclog.Info("cookie-issuer for JWTs not configured (cross login via JWT cookie will fail)")
+			return errors.New("cookie-issuer for JWTs not configured (cross login via JWT cookie will fail)")
 		}
 	} else {
 		cclog.Warn("config for JWTs not configured (cross login via JWT cookie will fail)")
@@ -93,6 +97,26 @@ func (ja *JWTCookieSessionAuthenticator) Init() error {
 	}
 
 	cclog.Info("JWT Cookie Session authenticator successfully registered")
+	return nil
+}
+
+// resolveCookieIssuer maps the deprecated trusted-issuer key onto
+// cookie-issuer. Differing values are an error rather than a guess.
+func resolveCookieIssuer(jc *JWTAuthConfig) error {
+	if jc.TrustedIssuer == "" {
+		return nil
+	}
+
+	switch jc.CookieIssuer {
+	case "":
+		cclog.Warn("jwts.trusted-issuer is deprecated: rename it to jwts.cookie-issuer")
+		jc.CookieIssuer = jc.TrustedIssuer
+	case jc.TrustedIssuer:
+		cclog.Warn("jwts.trusted-issuer is deprecated and repeats jwts.cookie-issuer: remove it")
+	default:
+		return fmt.Errorf("jwts.trusted-issuer (%q) and jwts.cookie-issuer (%q) differ: set only cookie-issuer (cross login via JWT cookie disabled)",
+			jc.TrustedIssuer, jc.CookieIssuer)
+	}
 	return nil
 }
 
@@ -133,9 +157,9 @@ func (ja *JWTCookieSessionAuthenticator) Login(
 		rawtoken = jwtCookie.Value
 	}
 
-	parser := jwt.NewParser(jwt.WithValidMethods([]string{jwt.SigningMethodEdDSA.Alg()}))
+	opts := []jwt.ParserOption{jwt.WithValidMethods([]string{jwt.SigningMethodEdDSA.Alg()})}
 
-	unverified, _, perr := parser.ParseUnverified(rawtoken, jwt.MapClaims{})
+	unverified, _, perr := jwt.NewParser(opts...).ParseUnverified(rawtoken, jwt.MapClaims{})
 	if perr != nil {
 		cclog.Warnf("JWT cookie session: error while parsing unverified token: %s", perr.Error())
 		return nil, perr
@@ -144,15 +168,21 @@ func (ja *JWTCookieSessionAuthenticator) Login(
 
 	var key any
 	switch issuer {
-	case jc.TrustedIssuer:
+	case jc.CookieIssuer:
+		// External token: if configured, it must name this instance as its
+		// audience. 'exp' stays optional (checked when present), as the
+		// external minters are not known to send it.
 		key = ja.publicKeyCrossLogin
+		if jc.CookieAudience != "" {
+			opts = append(opts, jwt.WithAudience(jc.CookieAudience))
+		}
 	case "":
 		key = ja.publicKey
 	default:
 		return nil, fmt.Errorf("JWT cookie session: untrusted issuer: %q", issuer)
 	}
 
-	token, err := parser.Parse(rawtoken, func(*jwt.Token) (any, error) { return key, nil })
+	token, err := jwt.NewParser(opts...).Parse(rawtoken, func(*jwt.Token) (any, error) { return key, nil })
 	if err != nil {
 		cclog.Warnf("JWT cookie session: error while parsing token: %s", err.Error())
 		return nil, err

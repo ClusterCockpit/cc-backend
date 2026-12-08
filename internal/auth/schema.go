@@ -29,7 +29,23 @@ var configSchema = `
           "type": "boolean"
         },
         "trusted-issuer": {
-          "description": "Issuer that should be accepted when validating external JWTs ",
+          "description": "Deprecated: use cookie-issuer. Still accepted; used as cookie-issuer when that key is unset.",
+          "type": "string"
+        },
+        "cookie-issuer": {
+          "description": "Issuer ('iss' claim) of externally generated JWTs accepted by the cookie session authenticator. Selects the cross-login public key; required for cookie login.",
+          "type": "string"
+        },
+        "cookie-audience": {
+          "description": "If set, externally generated cookie JWTs (iss == cookie-issuer) must list this value in their 'aud' claim.",
+          "type": "string"
+        },
+        "session-issuer": {
+          "description": "If set, session login tokens (/jwt-login) must carry this 'iss' claim.",
+          "type": "string"
+        },
+        "session-audience": {
+          "description": "If set, session login tokens (/jwt-login) must list this value in their 'aud' claim.",
           "type": "string"
         },
         "sync-user-on-login": {

@@ -38,11 +38,13 @@ func TestConfigSchemaAccepts(t *testing.T) {
 	sch := compileConfigSchema(t)
 
 	tests := map[string]string{
-		"jwts only":    `{"jwts":{"max-age":"2000h"}}`,
-		"oidc only":    `{"oidc":{"provider":"http://localhost:8080/realms/cc"}}`,
-		"empty":        `{}`,
-		"ldap":         `{"ldap":{"url":"ldap://127.0.0.1:389","user-base":"ou=users,dc=example,dc=com","search-dn":"cn=admin,dc=example,dc=com","user-bind":"uid={username},ou=users,dc=example,dc=com","user-filter":"(objectclass=posixAccount)","role-filters":{"admin":"(memberOf=cn=cc-admin,ou=groups,dc=example,dc=com)"}}}`,
-		"role-mapping": `{"oidc":{"provider":"http://p","role-mapping":{"cc-admin":"admin"}}}`,
+		"jwts only":           `{"jwts":{"max-age":"2000h"}}`,
+		"oidc only":           `{"oidc":{"provider":"http://localhost:8080/realms/cc"}}`,
+		"empty":               `{}`,
+		"ldap":                `{"ldap":{"url":"ldap://127.0.0.1:389","user-base":"ou=users,dc=example,dc=com","search-dn":"cn=admin,dc=example,dc=com","user-bind":"uid={username},ou=users,dc=example,dc=com","user-filter":"(objectclass=posixAccount)","role-filters":{"admin":"(memberOf=cn=cc-admin,ou=groups,dc=example,dc=com)"}}}`,
+		"role-mapping":        `{"oidc":{"provider":"http://p","role-mapping":{"cc-admin":"admin"}}}`,
+		"jwts claim checks":   `{"jwts":{"max-age":"2000h","cookie-issuer":"https://portal.example.com/","cookie-audience":"https://cc.example.com/","session-issuer":"https://portal.example.com/","session-audience":"https://cc.example.com/"}}`,
+		"jwts trusted-issuer": `{"jwts":{"max-age":"2000h","trusted-issuer":"https://portal.example.com/"}}`,
 	}
 
 	for name, raw := range tests {

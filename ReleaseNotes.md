@@ -18,6 +18,9 @@ again once.
   startup if they are still present. Replace them with `default-policy` and
   `default-algo`.
 
+Systems that mint `/jwt-login` tokens must set the `exp` claim: tokens without
+it are rejected from 1.6.0 on.
+
 See the behavior changes below for the details, as well as for the session
 cookie `Secure` flag and the removal of the `SESSION_KEY` environment variable.
 For release specific notes visit the [ClusterCockpit Documentation](https://clustercockpit.org/docs/release/).
@@ -142,9 +145,27 @@ For release specific notes visit the [ClusterCockpit Documentation](https://clus
   jobs only (live values) or on finished jobs only (persisted values). A query
   that combines `running` with other states is rejected with an error. A query
   without a state filter is answered for finished jobs only.
+- **`/jwt-login` tokens must carry `exp`**: `/jwt-login` rejects session login
+  tokens without an `exp` claim; before, such a token never expired. Make sure
+  every system that mints `/jwt-login` tokens sets it. Cookie-login tokens are
+  unchanged: `exp` is checked only when present.
+- **`jwts.trusted-issuer` renamed to `jwts.cookie-issuer`**: The old key is still
+  accepted and used as `cookie-issuer`, with a deprecation warning at startup.
+  If both keys are set to different values, cookie login is disabled and the
+  conflict is logged. Rename the key in `config.json`, but only once no older
+  binary reads the file: a binary that does not know a `jwts` key logs it as
+  unknown and ignores it. `trusted-issuer` never applied to `/jwt-login`
+  tokens: if it was set to check their issuer, set the same value as
+  `session-issuer`. Keep it as `cookie-issuer` as well if cookie login uses
+  that issuer too.
 
 ### New features
 
+- **Issuer and audience checks for JWT logins**: `jwts.session-issuer` and
+  `jwts.session-audience` make `/jwt-login` require that `iss` claim and that
+  value in the `aud` claim. `jwts.cookie-audience` does the same for `aud` on
+  external cookie-login tokens. All three are optional; unset keeps the previous
+  behaviour. Values are compared exactly, trailing slash included.
 - **Configurable footer links**: `main.footer-links` lets the Imprint and
   Privacy Policy footer entries point at internal pages (default) or external
   URLs. External `http(s)` targets open in a new tab; empty or unset values fall

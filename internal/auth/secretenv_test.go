@@ -107,10 +107,10 @@ func TestJWTSessionAuthenticatorInitSecretSources(t *testing.T) {
 
 func TestJWTCookieSessionAuthenticatorInitSecretSources(t *testing.T) {
 	setJwtConfig(t, &JWTAuthConfig{
-		// Init requires a cookie name and a trusted issuer before it accepts
+		// Init requires a cookie name and a cookie issuer before it accepts
 		// the configuration at all; neither is what this test is about.
 		CookieName:          "jwt",
-		TrustedIssuer:       "https://issuer.example.com/",
+		CookieIssuer:        "https://issuer.example.com/",
 		PublicKey:           b64("pub-from-config"),
 		PrivateKey:          b64("priv-from-config"),
 		CrossLoginPublicKey: b64("cross-from-config"),

@@ -256,7 +256,7 @@ func Init(authCfg *json.RawMessage) {
 		dec := json.NewDecoder(bytes.NewReader(*authCfg))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&Keys); err != nil {
-			cclog.Errorf("error while decoding ldap config: %v", err)
+			cclog.Errorf("error while decoding auth config: %v", err)
 		}
 
 		if Keys.LdapConfig != nil {
