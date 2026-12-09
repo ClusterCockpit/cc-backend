@@ -559,13 +559,22 @@ func HandleSearchBar(rw http.ResponseWriter, r *http.Request, buildInfo web.Buil
 					web.RenderTemplate(rw, "message.tmpl", &web.Page{Title: "Error", MsgType: "alert-danger", Message: "Missing Access Rights", User: *user, Roles: availableRoles, Build: buildInfo})
 				}
 			case "name":
-				usernames, _ := repo.FindColumnValues(user, strings.Trim(splitSearch[1], " "), "user", "username", "name")
+				term := strings.Trim(splitSearch[1], " ")
+				if term == "" {
+					// An empty term would match every name (LIKE '%%')
+					web.RenderTemplate(rw, "message.tmpl", &web.Page{Title: "Warning", MsgType: "alert-warning", Message: "Empty search", User: *user, Roles: availableRoles, Build: buildInfo})
+					return
+				}
+				usernames, _ := repo.FindColumnValues(user, term, "hpc_user", "username", "name")
 				if len(usernames) != 0 {
-					joinedNames := strings.Join(usernames, "&user=")
-					http.Redirect(rw, r, "/monitoring/users/?user="+joinedNames+"&startTime=last30d", http.StatusFound)
+					escaped := make([]string, len(usernames))
+					for i, username := range usernames {
+						escaped[i] = url.QueryEscape(username)
+					}
+					http.Redirect(rw, r, "/monitoring/users/?user="+strings.Join(escaped, "&user=")+"&startTime=last30d", http.StatusFound)
 				} else {
 					if user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport, schema.RoleManager}) {
-						http.Redirect(rw, r, "/monitoring/users/?user=NoUserNameFound&startTime=last30d", http.StatusPermanentRedirect)
+						http.Redirect(rw, r, "/monitoring/users/?user=NoUserNameFound&startTime=last30d", http.StatusFound)
 					} else {
 						web.RenderTemplate(rw, "message.tmpl", &web.Page{Title: "Error", MsgType: "alert-danger", Message: "Missing Access Rights", User: *user, Roles: availableRoles, Build: buildInfo})
 					}

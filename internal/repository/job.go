@@ -66,6 +66,7 @@ import (
 	"maps"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -541,8 +542,57 @@ var (
 	ErrForbidden = errors.New("not authorized")
 )
 
+// scopeColumnLookup restricts a FindColumnValue(s) query to the rows the user
+// may see. Admin and support are unrestricted. Managers see job rows of their
+// projects plus their own (SecurityCheckWithUser), and hpc_user rows of
+// themselves plus users with jobs in their projects (managerUserScope). Lookups
+// on any other table are refused for managers.
+func scopeColumnLookup(user *schema.User, table string, query sq.SelectBuilder) (sq.SelectBuilder, error) {
+	if user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport}) {
+		return query, nil
+	}
+
+	switch table {
+	case "job":
+		return SecurityCheckWithUser(user, query)
+	case "hpc_user":
+		return query.Where(managerUserScope(user)), nil
+	default:
+		return query, ErrForbidden
+	}
+}
+
+// scopeExactColumnLookup is scopeColumnLookup for an exact match. When a manager
+// looks up a value of job.hpc_user or job.project, that value decides
+// SecurityCheckWithUser's (job.project IN projects OR job.hpc_user = self)
+// before the query runs. The rows are the same, but SQLite then answers from the
+// covering index jobs_project_user instead of reading every job of the searched
+// user.
+func scopeExactColumnLookup(user *schema.User, table, whereColumn, value string, query sq.SelectBuilder) (sq.SelectBuilder, error) {
+	if table != "job" || !user.HasRole(schema.RoleManager) ||
+		user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport}) {
+		return scopeColumnLookup(user, table, query)
+	}
+
+	switch whereColumn {
+	case "hpc_user":
+		if value == user.Username {
+			return query, nil
+		}
+		return query.Where(sq.Eq{"job.project": user.Projects}), nil
+	case "project":
+		if slices.Contains(user.Projects, value) {
+			return query, nil
+		}
+		return query.Where(sq.Eq{"job.hpc_user": user.Username}), nil
+	default:
+		return scopeColumnLookup(user, table, query)
+	}
+}
+
 // FindColumnValue performs a generic column lookup in a database table with role-based access control.
-// Only users with admin, support, or manager roles can execute this query.
+// Only users with admin, support, or manager roles can execute this query; managers are limited
+// to the rows scopeColumnLookup allows.
 //
 // Parameters:
 //   - user: User context for authorization check
@@ -568,8 +618,16 @@ func (r *JobRepository) FindColumnValue(user *schema.User, searchterm string, ta
 	if user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport, schema.RoleManager}) {
 		theQuery := sq.Select(table+"."+selectColumn).Distinct().From(table).
 			Where(table+"."+whereColumn+compareStr, query)
+		if isLike {
+			theQuery, err = scopeColumnLookup(user, table, theQuery)
+		} else {
+			theQuery, err = scopeExactColumnLookup(user, table, whereColumn, searchterm, theQuery)
+		}
+		if err != nil {
+			return "", err
+		}
 
-		err := theQuery.RunWith(r.stmtCache).QueryRow().Scan(&result)
+		err = theQuery.RunWith(r.stmtCache).QueryRow().Scan(&result)
 
 		if err != nil && err != sql.ErrNoRows {
 			cclog.Warnf("Error while querying FindColumnValue (table=%s, column=%s): %v", table, selectColumn, err)
@@ -586,7 +644,8 @@ func (r *JobRepository) FindColumnValue(user *schema.User, searchterm string, ta
 
 // FindColumnValues performs a generic column lookup returning multiple matches with role-based access control.
 // Similar to FindColumnValue but returns all matching values instead of just the first.
-// Only users with admin, support, or manager roles can execute this query.
+// Only users with admin, support, or manager roles can execute this query; managers are limited
+// to the rows scopeColumnLookup allows.
 //
 // Parameters:
 //   - user: User context for authorization check
@@ -604,9 +663,13 @@ func (r *JobRepository) FindColumnValues(user *schema.User, query string, table 
 
 	emptyResult := make([]string, 0)
 	if user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport, schema.RoleManager}) {
-		rows, err := sq.Select(table+"."+selectColumn).Distinct().From(table).
-			Where(table+"."+whereColumn+" LIKE ?", fmt.Sprint("%", query, "%")).
-			RunWith(r.stmtCache).Query()
+		theQuery, err := scopeColumnLookup(user, table, sq.Select(table+"."+selectColumn).Distinct().From(table).
+			Where(table+"."+whereColumn+" LIKE ?", fmt.Sprint("%", query, "%")))
+		if err != nil {
+			return emptyResult, err
+		}
+
+		rows, err := theQuery.RunWith(r.stmtCache).Query()
 		if err != nil && err != sql.ErrNoRows {
 			cclog.Errorf("Error while querying FindColumnValues (table=%s, column=%s): %v", table, selectColumn, err)
 			return emptyResult, fmt.Errorf("failed to find column values: %w", err)

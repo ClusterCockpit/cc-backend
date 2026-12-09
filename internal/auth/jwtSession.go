@@ -45,8 +45,32 @@ func (ja *JWTSessionAuthenticator) Init() error {
 	}
 	ja.loginTokenKey = bytes
 
-	cclog.Info("JWT Session authenticator successfully registered")
+	checks := []string{"exp required"}
+	if iss := Keys.JwtConfig.SessionIssuer; iss != "" {
+		checks = append(checks, fmt.Sprintf("iss=%q", iss))
+	}
+	if aud := Keys.JwtConfig.SessionAudience; aud != "" {
+		checks = append(checks, fmt.Sprintf("aud=%q", aud))
+	}
+	cclog.Infof("JWT Session authenticator successfully registered (claim checks: %s)", strings.Join(checks, ", "))
 	return nil
+}
+
+// parserOptions returns the claim checks for session login tokens: an HMAC
+// signature, a mandatory 'exp', and 'iss'/'aud' when configured. golang-jwt
+// also requires the 'iss'/'aud' claim to be present once a value is expected.
+func (ja *JWTSessionAuthenticator) parserOptions() []jwt.ParserOption {
+	opts := []jwt.ParserOption{
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg(), jwt.SigningMethodHS512.Alg()}),
+		jwt.WithExpirationRequired(),
+	}
+	if iss := Keys.JwtConfig.SessionIssuer; iss != "" {
+		opts = append(opts, jwt.WithIssuer(iss))
+	}
+	if aud := Keys.JwtConfig.SessionAudience; aud != "" {
+		opts = append(opts, jwt.WithAudience(aud))
+	}
+	return opts
 }
 
 func (ja *JWTSessionAuthenticator) CanLogin(
@@ -69,17 +93,15 @@ func (ja *JWTSessionAuthenticator) Login(
 		rawtoken = r.URL.Query().Get("login-token")
 	}
 
-	token, err := jwt.Parse(rawtoken, func(t *jwt.Token) (any, error) {
-		if t.Method == jwt.SigningMethodHS256 || t.Method == jwt.SigningMethodHS512 {
-			// Defense in depth: an empty key would verify any HMAC signature.
-			// Init() already refuses to register without a key, so this should
-			// never trigger, but guard explicitly rather than trust the chain.
-			if len(ja.loginTokenKey) == 0 {
-				return nil, errors.New("JWT Session: HS login key not configured")
-			}
-			return ja.loginTokenKey, nil
+	// The signing method is restricted to HS256/HS512 by parserOptions().
+	token, err := jwt.NewParser(ja.parserOptions()...).Parse(rawtoken, func(t *jwt.Token) (any, error) {
+		// Defense in depth: an empty key would verify any HMAC signature.
+		// Init() already refuses to register without a key, so this should
+		// never trigger, but guard explicitly rather than trust the chain.
+		if len(ja.loginTokenKey) == 0 {
+			return nil, errors.New("JWT Session: HS login key not configured")
 		}
-		return nil, fmt.Errorf("JWT Session: unkown signing method for login token: %s (known: HS256, HS512, EdDSA)", t.Method.Alg())
+		return ja.loginTokenKey, nil
 	})
 	if err != nil {
 		cclog.Warnf("JWT Session: error while parsing token: %s", err.Error())
