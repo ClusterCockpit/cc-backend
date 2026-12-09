@@ -126,6 +126,13 @@ func (ja *JWTCookieSessionAuthenticator) CanLogin(
 	rw http.ResponseWriter,
 	r *http.Request,
 ) (*schema.User, bool) {
+	// A submitted username is a password login. Leave it to LDAP/local: the
+	// login loop stops at the first authenticator that fails, so a stale or
+	// foreign JWT cookie would otherwise block password logins.
+	if username != "" {
+		return nil, false
+	}
+
 	jc := Keys.JwtConfig
 	cookieName := ""
 	if jc.CookieName != "" {

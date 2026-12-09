@@ -222,6 +222,11 @@ For release specific notes visit the [ClusterCockpit Documentation](https://clus
   `user` table and never matched. It now finds users by real name (scoped for
   managers), escapes the usernames in the redirect, and answers an empty term
   with "Empty search".
+- **Password login with a JWT cookie present**: Every login request that carried
+  the `jwts.cookie-name` cookie went to the cookie authenticator, including the
+  password form. An expired, invalid or foreign cookie then failed the login
+  before the local password was checked. Requests that submit a username now go
+  to the LDAP and local authenticators.
 - **Footprint minimum**: The `min` footprint statistic of running jobs was always
   0 or less, because the per-node fold started at 0.
 - **Subcluster footprint statistic**: A subcluster-specific footprint statistic

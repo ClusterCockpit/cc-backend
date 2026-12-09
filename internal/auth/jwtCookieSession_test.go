@@ -41,6 +41,21 @@ func TestJWTCookieSessionLoginMalformedCookie(t *testing.T) {
 	})
 }
 
+func TestJWTCookieSessionCanLoginSkipsPasswordLogin(t *testing.T) {
+	setJwtConfig(t, &JWTAuthConfig{
+		CookieName:   testCookieName,
+		CookieIssuer: testIssuer,
+	})
+	ja := &JWTCookieSessionAuthenticator{}
+	r := cookieLoginRequest("stale-token")
+
+	_, ok := ja.CanLogin(nil, "", httptest.NewRecorder(), r)
+	assert.True(t, ok, "cookie login without a username")
+
+	_, ok = ja.CanLogin(nil, "alice", httptest.NewRecorder(), r)
+	assert.False(t, ok, "password login with a cookie present")
+}
+
 func TestJWTCookieSessionLoginClaimChecks(t *testing.T) {
 	ownPub, ownPriv, err := ed25519.GenerateKey(nil)
 	require.NoError(t, err)
