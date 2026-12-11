@@ -1,12 +1,15 @@
 # `cc-backend` version 1.6.0
 
-Supports job archive version 3 and database version 12.
+Supports job archive version 3 and database version 14.
 
 This release replaces the browser session implementation and requires a database
-migration to version 12. Run `./cc-backend -migrate-db` after upgrading; the new
+migration to version 14. Run `./cc-backend -migrate-db` after upgrading; the new
 `sessions` table is created automatically (a fresh `-init-db` also creates it).
 Existing login sessions are invalidated by the upgrade, so users have to log in
-again once.
+again once. The migration also builds a new index on the `job` table and
+recomputes the job table's query planner statistics (`ANALYZE job`): on a
+database with 17 million jobs this took about 2.5 minutes for the index, 2.3
+minutes for the statistics and 2.4 GB of disk space in our tests.
 
 **Two configuration changes are mandatory before starting 1.6.0:**
 
@@ -200,6 +203,17 @@ For release specific notes visit the [ClusterCockpit Documentation](https://clus
 - **Metric histograms in one pass**: The metric histograms of finished jobs are
   computed in one query over the matching jobs, with the bins counted in Go,
   instead of one query per metric. The bins are unchanged.
+- **Covering index for per-user job queries (migration 14)**: The new index
+  `jobs_user_starttime_stats` on `(hpc_user, start_time, duration, job_state,
+  num_nodes, num_hwthreads, num_acc, cluster, project, footprint)` answers the
+  user view's statistics and histograms, and filtered per-user job counts, from
+  the index alone, for the admin, user and manager roles. It replaces its prefix
+  `jobs_user_starttime_duration` (`jobs_user_starttime` on databases migrated by
+  pre-release builds). In our tests the cold user view of a user with about
+  250,000 jobs went from 13–16 s to 2–3 s; job inserts and the periodic duration
+  update of running jobs became 2–4 % slower. The migration ends with a full
+  `ANALYZE job` instead of `PRAGMA optimize`, which would have replaced existing
+  statistics by sampled ones.
 
 ### Bug fixes
 

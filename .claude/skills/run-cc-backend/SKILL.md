@@ -122,7 +122,7 @@ with `git checkout -- internal/repository/testdata/job.db` before committing.
 
 ## Troubleshooting
 
-- **`unsupported database version 0, need 13`**: the DB was never migrated. Run `setup`
+- **`unsupported database version 0, need 14`**: the DB was never migrated. Run `setup`
   again (it migrates first).
 - **Pipeline hangs after `start`** (e.g. `driver.sh start | tail`): a background process
   is holding the pipe. The driver redirects the server's stdio; if you launch the binary

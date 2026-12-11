@@ -21,6 +21,8 @@ import (
 // is added to internal/repository/migrations/sqlite3/.
 //
 // Version history:
+//   - Version 14: Covering index for per-user job queries (user view, job list counts),
+//     replaces the user/start_time prefix index
 //   - Version 13: Service table (fleet service registration/heartbeat), incl.
 //     scope column (cluster vs cluster-independent infra services)
 //   - Version 12: Sessions table (server-side sessions via alexedwards/scs)
@@ -28,7 +30,7 @@ import (
 //   - Version 10: Node table
 //
 // Migration files are embedded at build time from the migrations directory.
-const Version uint = 13
+const Version uint = 14
 
 //go:embed migrations/*
 var migrationFiles embed.FS
