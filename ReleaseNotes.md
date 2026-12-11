@@ -186,8 +186,27 @@ For release specific notes visit the [ClusterCockpit Documentation](https://clus
   against the internal metric store use the per-buffer aggregates whenever that
   gives the same result as reading the series, instead of reading every sample.
 
+### Database performance
+
+- **User view statistics in two requests**: The user view loads its totals with
+  the duration and node histograms, and its metric histograms, as two separate
+  GraphQL operations. Each has its own request timeout and error state, so a
+  failing metric histogram no longer hides the totals. No request is sent before
+  the filters are applied, and none for metric histograms while no metric is
+  selected.
+- **Job property histograms on demand**: `jobsStatistics` computes only the
+  requested `histDuration`, `histNumNodes`, `histNumCores` and `histNumAccs`
+  instead of all four (the user view requests two).
+- **Metric histograms in one pass**: The metric histograms of finished jobs are
+  computed in one query over the matching jobs, with the bins counted in Go,
+  instead of one query per metric. The bins are unchanged.
+
 ### Bug fixes
 
+- **Metric histogram panics**: `jobsStatistics` with metric histograms panicked
+  for a cluster filter other than `eq`, and for a filtered cluster that does not
+  configure the requested metric. A non-positive `numMetricBins` is now rejected
+  with an error instead of a panic.
 - **Footprint minimum**: The `min` footprint statistic of running jobs was always
   0 or less, because the per-node fold started at 0.
 - **Subcluster footprint statistic**: A subcluster-specific footprint statistic

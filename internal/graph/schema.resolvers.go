@@ -671,6 +671,10 @@ func (r *queryResolver) JobsStatistics(ctx context.Context, filter []*model.JobF
 	defaultDurationBins := "1h"
 	defaultMetricBins := 10
 
+	if numMetricBins != nil && *numMetricBins <= 0 && requireField(ctx, "histMetrics") {
+		return nil, fmt.Errorf("numMetricBins must be positive, got %d", *numMetricBins)
+	}
+
 	// Build requested fields map for selective column computation
 	statsFields := []string{
 		"totalJobs", "totalUsers", "totalWalltime", "totalNodes", "totalCores",
@@ -742,14 +746,20 @@ func (r *queryResolver) JobsStatistics(ctx context.Context, filter []*model.JobF
 		return nil, err
 	}
 
-	if requireField(ctx, "histDuration") || requireField(ctx, "histNumNodes") || requireField(ctx, "histNumCores") || requireField(ctx, "histNumAccs") {
+	histSel := repository.HistogramSelection{
+		Duration: requireField(ctx, "histDuration"),
+		NumNodes: requireField(ctx, "histNumNodes"),
+		NumCores: requireField(ctx, "histNumCores"),
+		NumAccs:  requireField(ctx, "histNumAccs"),
+	}
+	if histSel.Any() {
 
 		if numDurationBins == nil {
 			numDurationBins = &defaultDurationBins
 		}
 
 		if groupBy == nil {
-			stats[0], err = r.Repo.AddHistograms(ctx, filter, stats[0], numDurationBins)
+			stats[0], err = r.Repo.AddHistograms(ctx, filter, stats[0], numDurationBins, histSel)
 			if err != nil {
 				return nil, err
 			}

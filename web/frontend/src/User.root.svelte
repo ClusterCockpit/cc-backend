@@ -125,12 +125,17 @@
     return []
   });
 
-  let stats = $derived(
+  // Base statistics and metric histograms are separate operations: each has its own
+  // request (and server write deadline), cache entry and error state. Both wait until
+  // the filters are applied, so no request is sent with the initial empty filter.
+  let filtersApplied = $state(false);
+
+  let baseStats = $derived(
     queryStore({
       client: client,
       query: gql`
-        query ($jobFilters: [JobFilter!]!, $selectedHistograms: [String!], $numDurationBins: String, $numMetricBins: Int) {
-          jobsStatistics(filter: $jobFilters, metrics: $selectedHistograms, numDurationBins: $numDurationBins , numMetricBins: $numMetricBins ) {
+        query ($jobFilters: [JobFilter!]!, $numDurationBins: String) {
+          jobsStatistics(filter: $jobFilters, numDurationBins: $numDurationBins) {
             totalJobs
             shortJobs
             totalWalltime
@@ -144,6 +149,20 @@
               count
               value
             }
+          }
+        }
+      `,
+      variables: { jobFilters, numDurationBins },
+      pause: !filtersApplied,
+    })
+  );
+
+  let metricStats = $derived(
+    queryStore({
+      client: client,
+      query: gql`
+        query ($jobFilters: [JobFilter!]!, $selectedHistograms: [String!], $numMetricBins: Int) {
+          jobsStatistics(filter: $jobFilters, metrics: $selectedHistograms, numMetricBins: $numMetricBins) {
             histMetrics {
               metric
               unit
@@ -158,10 +177,11 @@
           }
         }
       `,
-      variables: { jobFilters, selectedHistograms, numDurationBins, numMetricBins },
+      variables: { jobFilters, selectedHistograms, numMetricBins },
+      pause: !filtersApplied || !(selectedHistograms?.length > 0),
     })
   );
-  const hasAccHours = $derived(($stats?.data?.jobsStatistics[0]?.totalAccHours || 0) != 0);
+  const hasAccHours = $derived(($baseStats?.data?.jobsStatistics[0]?.totalAccHours || 0) != 0);
 
   /* Functions */
   function resetJobSelection() {
@@ -228,6 +248,7 @@
       matchedJobs={showCompare? matchedCompareJobs: matchedListJobs}
       applyFilters={(detail) => {
         jobFilters = [...detail.filters, { user: { eq: user.username } }];
+        filtersApplied = true;
         selectedCluster = jobFilters[0]?.cluster
           ? jobFilters[0].cluster.eq
           : null;
@@ -281,11 +302,11 @@
 <!-- ROW3: Base Information-->
 {#if !showCompare}
   <Row cols={{ xs: 1, md: 3}} class="mb-2">
-    {#if $stats.error}
+    {#if $baseStats.error}
       <Col>
-        <Card body color="danger">{$stats.error.message}</Card>
+        <Card body color="danger">{$baseStats.error.message}</Card>
       </Col>
-    {:else if !$stats.data}
+    {:else if !$baseStats.data}
       <Col>
         <Spinner secondary />
       </Col>
@@ -312,8 +333,8 @@
             <tr>
               <th scope="row">Total Jobs</th>
               <td>
-                <span style="cursor: help;" title="{$stats?.data?.jobsStatistics[0]?.totalJobs || 0} Jobs">
-                  {formatNumber($stats?.data?.jobsStatistics[0]?.totalJobs || 0)} Jobs
+                <span style="cursor: help;" title="{$baseStats?.data?.jobsStatistics[0]?.totalJobs || 0} Jobs">
+                  {formatNumber($baseStats?.data?.jobsStatistics[0]?.totalJobs || 0)} Jobs
                 </span>
               </td>
             </tr>
@@ -328,24 +349,24 @@
                 </Tooltip>
               </th>
               <td>
-                <span style="cursor: help;" title="{$stats?.data?.jobsStatistics[0]?.shortJobs || 0} Jobs">
-                  {formatNumber($stats?.data?.jobsStatistics[0]?.shortJobs || 0)} Jobs
+                <span style="cursor: help;" title="{$baseStats?.data?.jobsStatistics[0]?.shortJobs || 0} Jobs">
+                  {formatNumber($baseStats?.data?.jobsStatistics[0]?.shortJobs || 0)} Jobs
                 </span>
               </td>
             </tr>
             <tr>
               <th scope="row">Total Walltime</th>
               <td>
-                <span style="cursor: help;" title="{$stats?.data?.jobsStatistics[0]?.totalWalltime || 0} Hours">
-                  {formatNumber($stats?.data?.jobsStatistics[0]?.totalWalltime || 0)} Hours
+                <span style="cursor: help;" title="{$baseStats?.data?.jobsStatistics[0]?.totalWalltime || 0} Hours">
+                  {formatNumber($baseStats?.data?.jobsStatistics[0]?.totalWalltime || 0)} Hours
                 </span>
               </td>
             </tr>
             <tr>
               <th scope="row">Total Core Hours</th>
               <td>
-                <span style="cursor: help;" title="{$stats?.data?.jobsStatistics[0]?.totalCoreHours || 0} Hours">
-                  {formatNumber($stats?.data?.jobsStatistics[0]?.totalCoreHours || 0)} Hours
+                <span style="cursor: help;" title="{$baseStats?.data?.jobsStatistics[0]?.totalCoreHours || 0} Hours">
+                  {formatNumber($baseStats?.data?.jobsStatistics[0]?.totalCoreHours || 0)} Hours
                 </span>
               </td>
             </tr>
@@ -353,8 +374,8 @@
               <tr>
                 <th scope="row">Total Accelerator Hours</th>
                 <td>
-                  <span style="cursor: help;" title="{$stats?.data?.jobsStatistics[0]?.totalAccHours || 0} Hours">
-                    {formatNumber($stats?.data?.jobsStatistics[0]?.totalAccHours || 0)} Hours
+                  <span style="cursor: help;" title="{$baseStats?.data?.jobsStatistics[0]?.totalAccHours || 0} Hours">
+                    {formatNumber($baseStats?.data?.jobsStatistics[0]?.totalAccHours || 0)} Hours
                   </span>
                 </td>
               </tr>
@@ -363,9 +384,9 @@
         </Table>
       </Col>
       <Col class="px-1">
-        {#key $stats?.data?.jobsStatistics[0]?.histDuration}
+        {#key $baseStats?.data?.jobsStatistics[0]?.histDuration}
           <Histogram
-            data={convert2uplot($stats?.data?.jobsStatistics[0]?.histDuration)}
+            data={convert2uplot($baseStats?.data?.jobsStatistics[0]?.histDuration)}
             title="Duration Distribution"
             xlabel="Job Runtimes"
             xunit="Runtime"
@@ -378,9 +399,9 @@
         {/key}
       </Col>
       <Col class="px-1">
-        {#key $stats?.data?.jobsStatistics[0]?.histNumNodes}
+        {#key $baseStats?.data?.jobsStatistics[0]?.histNumNodes}
           <Histogram
-            data={convert2uplot($stats?.data?.jobsStatistics[0]?.histNumNodes)}
+            data={convert2uplot($baseStats?.data?.jobsStatistics[0]?.histNumNodes)}
             title="Number of Nodes Distribution"
             xlabel="Allocated Nodes"
             xunit="Nodes"
@@ -424,13 +445,13 @@
     </Col>
   </Row>
   {#if selectedHistograms?.length > 0}
-    {#if $stats.error}
+    {#if $metricStats.error}
       <Row>
         <Col>
-          <Card body color="danger">{$stats.error.message}</Card>
+          <Card body color="danger">{$metricStats.error.message}</Card>
         </Col>
       </Row>
-    {:else if !$stats.data}
+    {:else if !$metricStats.data}
       <Row>
         <Col>
           <Spinner secondary />
@@ -452,9 +473,9 @@
         />
       {/snippet}
 
-      {#key $stats?.data?.jobsStatistics[0]?.histMetrics}
+      {#key $metricStats?.data?.jobsStatistics[0]?.histMetrics}
         <PlotGrid
-          items={$stats?.data?.jobsStatistics[0]?.histMetrics || []}
+          items={$metricStats?.data?.jobsStatistics[0]?.histMetrics || []}
           itemsPerRow={3}
           {gridContent}
         />
