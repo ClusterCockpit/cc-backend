@@ -69,7 +69,7 @@ func TestJobListStateHint(t *testing.T) {
 		{"project filter, duration", admin, stateFilters("", "pb", completed), sortBy("duration"), "+job.job_state = 'completed'"},
 		{"role user, own jobs", user, stateFilters("", "", completed), sortBy("startTime"), "+job.job_state = 'completed'"},
 		{"all users", admin, stateFilters("", "", completed), sortBy("startTime"), " job.job_state = 'completed'"},
-		{"manager's projects, merged parts", manager, stateFilters("", "", completed), sortBy("startTime"), "+job.job_state = 'completed'"},
+		{"manager's projects, merged branches", manager, stateFilters("", "", completed), sortBy("startTime"), "+job.job_state = 'completed'"},
 		{"manager's projects, one query", manager, stateFilters("", "", completed), sortBy("numNodes"), " job.job_state = 'completed'"},
 		{"running keeps the partial indexes", admin, stateFilters("u001", "", running), sortBy("startTime"), " job.job_state = 'running'"},
 		{"sort not in the user index", admin, stateFilters("u001", "", completed), sortBy("numNodes"), " job.job_state = 'completed'"},
@@ -193,12 +193,12 @@ func TestManagerJobListScope(t *testing.T) {
 	}
 	tag := []string{"1"}
 	for _, c := range []struct {
-		name    string
-		ctx     context.Context
-		filters []*model.JobFilter
-		order   *model.OrderByInput
-		page    *model.PageRequest
-		parts   int // 0: the single query
+		name     string
+		ctx      context.Context
+		filters  []*model.JobFilter
+		order    *model.OrderByInput
+		page     *model.PageRequest
+		branches int // 0: the single query
 	}{
 		{"no filter", managerCtx("pa", "o'q", "pa"), nil, sortBy("startTime"), page, 3},
 		{"one state", managerCtx("pa", "o'q"), stateFilters("", "", completed), sortBy("duration"), page, 3},
@@ -224,23 +224,23 @@ func TestManagerJobListScope(t *testing.T) {
 		require.NoError(t, err, c.name)
 		s, _, err := q.ToSql()
 		require.NoError(t, err, c.name)
-		if c.parts == 0 {
+		if c.branches == 0 {
 			assert.NotContains(t, s, "UNION ALL", c.name)
 			continue
 		}
-		assert.Equal(t, c.parts-1, strings.Count(s, "UNION ALL"), c.name)
-		assert.Equal(t, c.parts-1, strings.Count(s, "job.hpc_user <> ?"), c.name)
+		assert.Equal(t, c.branches-1, strings.Count(s, "UNION ALL"), c.name)
+		assert.Equal(t, c.branches-1, strings.Count(s, "job.hpc_user <> ?"), c.name)
 		assert.NotContains(t, s, " OR ", c.name)
 	}
 }
 
-// partIndex matches a merged part that reads a project's or a user's jobs in
+// branchIndex matches a merged branch that reads a project's or a user's jobs in
 // sort order (also with a cluster filter).
-var partIndex = regexp.MustCompile(`SEARCH job USING INDEX jobs_(cluster_)?(project|user)_`)
+var branchIndex = regexp.MustCompile(`SEARCH job USING INDEX jobs_(cluster_)?(project|user)_`)
 
-// The merged parts walk a project or user index in sort order, and SQLite merges
+// The merged branches walk a project or user index in sort order, and SQLite merges
 // them, under sampled, full and no statistics. Only a start time range sorted by
-// duration may sort (without statistics), within the range of each part.
+// duration may sort (without statistics), within the range of each branch.
 func TestManagerJobListPlan(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "job.db")
 	migrateTo(t, path, Version)
@@ -271,7 +271,7 @@ func TestManagerJobListPlan(t *testing.T) {
 						require.Equal(t, k, strings.Count(query, "UNION ALL"), what)
 						plan := explain(t, path, query, args)
 						assert.Contains(t, plan, "MERGE (UNION ALL)", what)
-						assert.Len(t, partIndex.FindAllString(plan, -1), k+1, what)
+						assert.Len(t, branchIndex.FindAllString(plan, -1), k+1, what)
 						assert.Equal(t, k, strings.Count(plan, "jobs_project_")+strings.Count(plan, "jobs_cluster_project_"), what)
 						if !(filters != nil && filters[0].StartTime != nil && field == "duration") {
 							assert.NotContains(t, plan, "USE TEMP B-TREE", what)
@@ -368,7 +368,7 @@ func TestManagerJobListEquivalence(t *testing.T) {
 				fq := &FootprintQuery{Filters: filters, Order: &model.OrderByInput{Field: field, Type: "col", Order: order}}
 				compare := func(page *model.PageRequest) int {
 					what := fmt.Sprintf("%s, %s %s, %d per page, page %d", name, field, order, page.ItemsPerPage, page.Page)
-					require.NotNil(t, mergedManagerProjects(ctx, fq, page), what)
+					require.True(t, mergesManagerList(ctx, fq, page), what)
 					merged, err := jobListQuery(ctx, fq, page)
 					require.NoError(t, err, what)
 					single, err := singleJobListQuery(ctx, fq, page)
@@ -395,4 +395,65 @@ func TestManagerJobListEquivalence(t *testing.T) {
 	}
 	require.Positive(t, rows)
 	t.Logf("%d pages compared, %d rows", checks, rows)
+}
+
+// SecurityCheckWithUser, the state hint and the manager merge give every role
+// combination the same access, because all three ask jobAccessOf.
+func TestJobAccess(t *testing.T) {
+	page := &model.PageRequest{ItemsPerPage: 10, Page: 1}
+	fq := &FootprintQuery{Order: sortBy("startTime")}
+	user := func(roles []string, projects []string) *schema.User {
+		return &schema.User{Username: "u", Roles: roles, Projects: projects}
+	}
+	pa := []string{"pa"}
+	for _, c := range []struct {
+		name string
+		user *schema.User
+		want jobAccess
+	}{
+		{"no user", nil, accessNone},
+		{"no roles", user(nil, nil), accessNone},
+		{"anonymous", user([]string{"anonymous"}, nil), accessNone},
+		{"api", user([]string{"api"}, nil), accessAll},
+		{"admin", user([]string{"admin"}, nil), accessAll},
+		{"support and user", user([]string{"support", "user"}, nil), accessAll},
+		{"admin and manager with projects", user([]string{"admin", "manager"}, pa), accessAll},
+		{"support and manager with projects", user([]string{"support", "manager"}, pa), accessAll},
+		{"manager with projects", user([]string{"manager"}, pa), accessProjects},
+		{"user and manager with projects", user([]string{"user", "manager"}, pa), accessProjects},
+		{"api and manager with projects", user([]string{"api", "manager"}, pa), accessProjects},
+		{"manager without projects", user([]string{"user", "manager"}, nil), accessOwn},
+		{"user", user([]string{"user"}, nil), accessOwn},
+		{"user with projects", user([]string{"user"}, pa), accessOwn},
+		{"api and user", user([]string{"api", "user"}, nil), accessOwn},
+		{"api and anonymous", user([]string{"api", "anonymous"}, nil), accessNone},
+	} {
+		access, err := jobAccessOf(c.user)
+		assert.Equal(t, c.want, access, c.name)
+		assert.Equal(t, c.want == accessNone, err != nil, c.name)
+
+		q, err := SecurityCheckWithUser(c.user, sq.Select("job.id").From("job"))
+		if c.want == accessNone {
+			assert.Error(t, err, c.name)
+		} else {
+			require.NoError(t, err, c.name)
+			s, _, err := q.ToSql()
+			require.NoError(t, err, c.name)
+			switch c.want {
+			case accessAll:
+				assert.Equal(t, "SELECT job.id FROM job", s, c.name)
+			case accessProjects:
+				assert.Equal(t, "SELECT job.id FROM job WHERE (job.project IN (?) OR job.hpc_user = ?)", s, c.name)
+			case accessOwn:
+				assert.Equal(t, "SELECT job.id FROM job WHERE job.hpc_user = ?", s, c.name)
+			}
+		}
+
+		ctx := context.Background()
+		if c.user != nil {
+			ctx = context.WithValue(ctx, ContextUserKey, c.user)
+		}
+		assert.Equal(t, c.want == accessOwn, pinsUserOrProject(ctx, nil), "%s: state hint", c.name)
+		assert.Equal(t, c.want == accessProjects, mergesManagerList(ctx, fq, page), "%s: merge", c.name)
+	}
 }

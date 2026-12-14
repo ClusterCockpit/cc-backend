@@ -45,7 +45,7 @@ const (
 //
 // Returns a slice of jobs matching the criteria, or an error if the query fails.
 // The function enforces role-based access control through SecurityCheck, or,
-// for a page of a manager's jobs, through the same predicate split into parts
+// for a page of a manager's jobs, through the same predicate split into branches
 // (see managerJobListQuery).
 func (r *JobRepository) QueryJobs(
 	ctx context.Context,
@@ -89,33 +89,30 @@ func (r *JobRepository) QueryJobsRouted(
 
 // jobListQuery builds the SELECT of QueryJobsRouted.
 func jobListQuery(ctx context.Context, fq *FootprintQuery, page *model.PageRequest) (sq.SelectBuilder, error) {
-	if projects := mergedManagerProjects(ctx, fq, page); projects != nil {
-		return managerJobListQuery(GetUserFromContext(ctx).Username, projects, fq, page)
+	if mergesManagerList(ctx, fq, page) {
+		return managerJobListQuery(GetUserFromContext(ctx), fq, page)
 	}
 	return singleJobListQuery(ctx, fq, page)
 }
 
-// maxMergedProjects is the most projects of a manager whose job list is merged
-// from one query per project (see managerJobListQuery). Above it the single
-// query is used.
+// maxMergedProjects is the most distinct projects of a manager whose job list is
+// merged from one branch per project (see managerJobListQuery). Above it the
+// single query is used.
 const maxMergedProjects = 32
 
-// mergedManagerProjects returns the distinct projects of a manager whose job
-// list jobListQuery builds with managerJobListQuery, or nil. That is a page of
-// the jobs a manager with projects may see (the manager case of
-// SecurityCheckWithUser), not pinned to one user or project by an eq filter,
+// mergesManagerList reports whether jobListQuery builds a job list with
+// managerJobListQuery: a page of the jobs of a user with accessProjects (a
+// manager with projects), not pinned to one user or project by an eq filter,
 // sorted by start_time or duration, with no state filter or one state other
-// than running, and without tag or id filters.
-func mergedManagerProjects(ctx context.Context, fq *FootprintQuery, page *model.PageRequest) []string {
-	user := GetUserFromContext(ctx)
-	if user == nil || page == nil || page.ItemsPerPage == -1 || !orderedByUserIndex(fq.Order) {
-		return nil
+// than running, without tag or id filters, and for at most maxMergedProjects
+// distinct projects.
+func mergesManagerList(ctx context.Context, fq *FootprintQuery, page *model.PageRequest) bool {
+	if page == nil || page.ItemsPerPage == -1 || !orderedByUserIndex(fq.Order) {
+		return false
 	}
-	// The role order of SecurityCheckWithUser.
-	if len(user.Roles) == 1 && user.HasRole(schema.RoleAPI) ||
-		user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport}) ||
-		!user.HasRole(schema.RoleManager) || len(user.Projects) == 0 {
-		return nil
+	user := GetUserFromContext(ctx)
+	if access, _ := jobAccessOf(user); access != accessProjects {
+		return false
 	}
 	for _, f := range fq.Filters {
 		if f == nil {
@@ -124,30 +121,21 @@ func mergedManagerProjects(ctx context.Context, fq *FootprintQuery, page *model.
 		if f.User != nil && f.User.Eq != nil || f.Project != nil && f.Project.Eq != nil ||
 			f.Tags != nil || f.DbID != nil ||
 			len(f.State) > 1 || len(f.State) == 1 && f.State[0] == schema.JobStateRunning {
-			return nil
+			return false
 		}
 	}
-	projects := slices.Clone(user.Projects)
-	slices.Sort(projects)
-	projects = slices.Compact(projects)
-	if len(projects) > maxMergedProjects {
-		return nil
-	}
-	return projects
+	return len(distinctProjects(user)) <= maxMergedProjects
 }
 
-// managerJobListQuery builds a page of a manager's jobs as one query per project
-// without the manager's own jobs, plus one query for all of the manager's own
-// jobs, combined with UNION ALL. The parts are disjoint (hpc_user and project are
-// NOT NULL), and together they are the manager case of SecurityCheckWithUser,
-// job.project IN (...) OR job.hpc_user = ?. Each part is pinned to one project or
-// one user, so it walks that project's or user's index in sort order (with the
-// state hint, see buildWhereClause), and SQLite merges the parts and stops after
-// the page. With a state filter, the single query reads every job of the
+// managerJobListQuery builds a page of a manager's jobs as one query per branch
+// of splitProjectAccess, combined with UNION ALL. Each branch is pinned to one
+// project or one user, so it walks that project's or user's index in sort order
+// (with the state hint, see buildWhereClause), and SQLite merges the branches and
+// stops after the page. With a state filter, the single query reads every job of the
 // projects in that state from the table and sorts them, so its cost grows with
 // the projects' jobs in that state. Rows with equal sort values may come in
 // another order than from the single query; neither order is defined.
-func managerJobListQuery(username string, projects []string, fq *FootprintQuery, page *model.PageRequest) (sq.SelectBuilder, error) {
+func managerJobListQuery(user *schema.User, fq *FootprintQuery, page *model.PageRequest) (sq.SelectBuilder, error) {
 	var none sq.SelectBuilder
 	offset, limit, err := pageBounds(page)
 	if err != nil {
@@ -163,22 +151,17 @@ func managerJobListQuery(username string, projects []string, fq *FootprintQuery,
 		return none, errors.New("invalid sorting order for column")
 	}
 
-	part := func(scope sq.Sqlizer) sq.SelectBuilder {
+	branch := func(scope sq.Sqlizer) sq.SelectBuilder {
 		q := sq.Select(jobColumns...).From("job").Where(scope)
 		for _, f := range fq.Filters {
 			q = buildWhereClause(f, q, true)
 		}
 		return q
 	}
-	scopes := make([]sq.Sqlizer, 0, len(projects)+1)
-	for _, p := range projects {
-		scopes = append(scopes, sq.And{sq.Eq{"job.project": p}, sq.NotEq{"job.hpc_user": username}})
-	}
-	scopes = append(scopes, sq.Eq{"job.hpc_user": username})
-
-	query := part(scopes[0])
+	scopes := splitProjectAccess(user)
+	query := branch(scopes[0])
 	for _, scope := range scopes[1:] {
-		s, args, err := part(scope).ToSql()
+		s, args, err := branch(scope).ToSql()
 		if err != nil {
 			return none, err
 		}
@@ -375,33 +358,76 @@ func (r *JobRepository) CountJobsRouted(
 //   - Manager role: Access to jobs in managed projects plus own jobs
 //   - User role: Access only to own jobs
 //
-// Returns an error if the user is nil or has no recognized roles.
-//
-// mergedManagerProjects and managerJobListQuery (the manager case) and
-// pinsUserOrProject follow these cases and their order: change them together.
+// Returns an error if the user is nil or has no recognized roles. The rules are
+// decided by jobAccessOf.
 func SecurityCheckWithUser(user *schema.User, query sq.SelectBuilder) (sq.SelectBuilder, error) {
-	if user == nil {
-		var qnil sq.SelectBuilder
-		return qnil, fmt.Errorf("user context is nil")
-	}
-
-	switch {
-	case len(user.Roles) == 1 && user.HasRole(schema.RoleAPI):
+	access, err := jobAccessOf(user)
+	switch access {
+	case accessAll:
 		return query, nil
-	case user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport}):
-		return query, nil
-	case user.HasRole(schema.RoleManager):
-		if len(user.Projects) != 0 {
-			return query.Where(sq.Or{sq.Eq{"job.project": user.Projects}, sq.Eq{"job.hpc_user": user.Username}}), nil
+	case accessProjects:
+		return query.Where(sq.Or{sq.Eq{"job.project": user.Projects}, sq.Eq{"job.hpc_user": user.Username}}), nil
+	case accessOwn:
+		if user.HasRole(schema.RoleManager) {
+			cclog.Debugf("Manager '%s' has no assigned projects, restricting to personal jobs", user.Username)
 		}
-		cclog.Debugf("Manager '%s' has no assigned projects, restricting to personal jobs", user.Username)
-		return query.Where("job.hpc_user = ?", user.Username), nil
-	case user.HasRole(schema.RoleUser):
 		return query.Where("job.hpc_user = ?", user.Username), nil
 	default:
 		var qnil sq.SelectBuilder
-		return qnil, fmt.Errorf("user has no or unknown roles")
+		return qnil, err
 	}
+}
+
+// jobAccess says which jobs a user may see.
+type jobAccess int
+
+const (
+	accessNone     jobAccess = iota // no user, or no known role
+	accessAll                       // the API role alone, admin, support
+	accessProjects                  // a manager with projects: the projects' jobs and own jobs
+	accessOwn                       // a user, or a manager without projects: own jobs
+)
+
+// jobAccessOf decides which jobs a user may see, for SecurityCheckWithUser and
+// for the job list builders that choose a query shape by it (pinsUserOrProject,
+// mergesManagerList). The first matching rule wins. With an error it returns
+// accessNone.
+func jobAccessOf(user *schema.User) (jobAccess, error) {
+	switch {
+	case user == nil:
+		return accessNone, fmt.Errorf("user context is nil")
+	case len(user.Roles) == 1 && user.HasRole(schema.RoleAPI):
+		return accessAll, nil
+	case user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport}):
+		return accessAll, nil
+	case user.HasRole(schema.RoleManager) && len(user.Projects) != 0:
+		return accessProjects, nil
+	case user.HasRole(schema.RoleManager), user.HasRole(schema.RoleUser):
+		return accessOwn, nil
+	default:
+		return accessNone, fmt.Errorf("user has no or unknown roles")
+	}
+}
+
+// splitProjectAccess is the accessProjects predicate of SecurityCheckWithUser,
+// job.project IN (...) OR job.hpc_user = ?, split into disjoint predicates, one
+// per UNION ALL branch: one per distinct project without the user's own jobs,
+// then one for all of the user's own jobs. They are disjoint because hpc_user and
+// project are NOT NULL.
+func splitProjectAccess(user *schema.User) []sq.Sqlizer {
+	projects := distinctProjects(user)
+	scopes := make([]sq.Sqlizer, 0, len(projects)+1)
+	for _, p := range projects {
+		scopes = append(scopes, sq.And{sq.Eq{"job.project": p}, sq.NotEq{"job.hpc_user": user.Username}})
+	}
+	return append(scopes, sq.Eq{"job.hpc_user": user.Username})
+}
+
+// distinctProjects returns the user's projects sorted and without duplicates.
+func distinctProjects(user *schema.User) []string {
+	projects := slices.Clone(user.Projects)
+	slices.Sort(projects)
+	return slices.Compact(projects)
 }
 
 // SecurityCheck extracts the user from the context and applies role-based access
@@ -432,27 +458,15 @@ func orderedByUserIndex(order *model.OrderByInput) bool {
 
 // pinsUserOrProject reports whether a job query is limited to one user or one
 // project by equality: a user or project eq filter, or the security predicate of
-// the user role (and of a manager without projects). The role cases follow
-// SecurityCheckWithUser.
+// a user with accessOwn (see jobAccessOf).
 func pinsUserOrProject(ctx context.Context, filters []*model.JobFilter) bool {
 	for _, f := range filters {
 		if f != nil && (f.User != nil && f.User.Eq != nil || f.Project != nil && f.Project.Eq != nil) {
 			return true
 		}
 	}
-	user := GetUserFromContext(ctx)
-	switch {
-	case user == nil:
-		return false
-	case len(user.Roles) == 1 && user.HasRole(schema.RoleAPI):
-		return false
-	case user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport}):
-		return false
-	case user.HasRole(schema.RoleManager):
-		return len(user.Projects) == 0
-	default:
-		return user.HasRole(schema.RoleUser)
-	}
+	access, _ := jobAccessOf(GetUserFromContext(ctx))
+	return access == accessOwn
 }
 
 // buildWhereClause is BuildWhereClause. With stateHint, a single state other than
