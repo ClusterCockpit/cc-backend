@@ -44,7 +44,9 @@ const (
 //   - order: Optional sorting specification (column or footprint field)
 //
 // Returns a slice of jobs matching the criteria, or an error if the query fails.
-// The function enforces role-based access control through SecurityCheck.
+// The function enforces role-based access control through SecurityCheck, or,
+// for a page of a manager's jobs, through the same predicate split into parts
+// (see managerJobListQuery).
 func (r *JobRepository) QueryJobs(
 	ctx context.Context,
 	filters []*model.JobFilter,
@@ -374,6 +376,9 @@ func (r *JobRepository) CountJobsRouted(
 //   - User role: Access only to own jobs
 //
 // Returns an error if the user is nil or has no recognized roles.
+//
+// mergedManagerProjects and managerJobListQuery (the manager case) and
+// pinsUserOrProject follow these cases and their order: change them together.
 func SecurityCheckWithUser(user *schema.User, query sq.SelectBuilder) (sq.SelectBuilder, error) {
 	if user == nil {
 		var qnil sq.SelectBuilder

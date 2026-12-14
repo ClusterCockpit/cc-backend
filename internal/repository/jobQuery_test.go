@@ -143,18 +143,26 @@ func TestJobListStateHintPlan(t *testing.T) {
 		want    string
 		without map[string]string
 	}{
-		{"user filter", admin, stateFilters("u001", "", completed), sortBy("startTime"),
+		{
+			"user filter", admin, stateFilters("u001", "", completed), sortBy("startTime"),
 			"SEARCH job USING INDEX jobs_user_starttime_stats (hpc_user=?)",
-			map[string]string{"sampled": stateWalk, "full": sorted}},
-		{"role user, own jobs", roleCtx("u001", []string{"user"}, nil), stateFilters("", "", completed), sortBy("startTime"),
+			map[string]string{"sampled": stateWalk, "full": sorted},
+		},
+		{
+			"role user, own jobs", roleCtx("u001", []string{"user"}, nil), stateFilters("", "", completed), sortBy("startTime"),
 			"SEARCH job USING INDEX jobs_user_starttime_stats (hpc_user=?)",
-			map[string]string{"sampled": stateWalk, "full": sorted}},
-		{"user filter, duration", admin, stateFilters("u001", "", completed), sortBy("duration"),
+			map[string]string{"sampled": stateWalk, "full": sorted},
+		},
+		{
+			"user filter, duration", admin, stateFilters("u001", "", completed), sortBy("duration"),
 			"SEARCH job USING INDEX jobs_user_duration_starttime (hpc_user=?)",
-			map[string]string{"sampled": stateWalk}},
-		{"project filter", admin, stateFilters("", "p001", completed), sortBy("startTime"),
+			map[string]string{"sampled": stateWalk},
+		},
+		{
+			"project filter", admin, stateFilters("", "p001", completed), sortBy("startTime"),
 			"SEARCH job USING INDEX jobs_project_starttime_duration (project=?)",
-			map[string]string{"sampled": stateWalk, "full": sorted}},
+			map[string]string{"sampled": stateWalk, "full": sorted},
+		},
 	}
 	for _, regime := range []string{"sampled", "full"} {
 		loadStat1(t, path, regime)
@@ -232,7 +240,7 @@ var partIndex = regexp.MustCompile(`SEARCH job USING INDEX jobs_(cluster_)?(proj
 
 // The merged parts walk a project or user index in sort order, and SQLite merges
 // them, under sampled, full and no statistics. Only a start time range sorted by
-// duration sorts, within the range of each part.
+// duration may sort (without statistics), within the range of each part.
 func TestManagerJobListPlan(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "job.db")
 	migrateTo(t, path, Version)
@@ -277,7 +285,7 @@ func TestManagerJobListPlan(t *testing.T) {
 
 // seedManagerJobs inserts 630 jobs with unique start times and durations: users
 // mgr and u1..u6, projects pa, o'q, pb and px, six states, clusters c1 and c2.
-// Every combination of user, project and state occurs, so that the manager of pa
+// Every combination of user, project, state and cluster occurs, so that the manager of pa
 // and o'q sees jobs of others in them, own jobs in them, and own jobs in pb and
 // px, and does not see the jobs of others in pb and px.
 func seedManagerJobs(t *testing.T, path string) {
@@ -285,7 +293,7 @@ func seedManagerJobs(t *testing.T, path string) {
 	execSQL(t, path, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 630)
 		INSERT INTO job (job_id, cluster, subcluster, submit_time, start_time, hpc_user, project, duration,
 			walltime, job_state, resources, num_nodes, smt, shared, monitoring_status, energy, footprint)
-		SELECT i, CASE i % 3 WHEN 0 THEN 'c2' ELSE 'c1' END, 'main', 0, 1700000000 + (i * 7907) % 630 * 60,
+		SELECT i, CASE WHEN i % 11 < 4 THEN 'c2' ELSE 'c1' END, 'main', 0, 1700000000 + (i * 7907) % 630 * 60,
 			CASE i % 7 WHEN 0 THEN 'mgr' ELSE 'u' || (i % 7) END,
 			CASE i % 5 WHEN 0 THEN 'pa' WHEN 1 THEN 'o''q' WHEN 2 THEN 'pb' WHEN 3 THEN 'px' ELSE 'pa' END,
 			(i * 7919) % 100003, 86400,
@@ -354,6 +362,7 @@ func TestManagerJobListEquivalence(t *testing.T) {
 	}
 	checks, rows := 0, 0
 	for name, filters := range filterSets {
+		setRows := rows
 		for _, field := range []string{"startTime", "duration"} {
 			for _, order := range []model.SortDirectionEnum{model.SortDirectionEnumDesc, model.SortDirectionEnumAsc} {
 				fq := &FootprintQuery{Filters: filters, Order: &model.OrderByInput{Field: field, Type: "col", Order: order}}
@@ -382,6 +391,7 @@ func TestManagerJobListEquivalence(t *testing.T) {
 				}
 			}
 		}
+		require.Positive(t, rows-setRows, "%s matches no rows", name)
 	}
 	require.Positive(t, rows)
 	t.Logf("%d pages compared, %d rows", checks, rows)

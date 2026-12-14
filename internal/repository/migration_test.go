@@ -102,9 +102,9 @@ func seedSkewedJobs(t *testing.T, path string) {
 			'[]', 1, 1, 'none', 1, 0, 'null' FROM n`)
 }
 
-// statField returns field i of the job index's sqlite_stat1 row: 0 is the row
-// count, 1 the average rows per value of the first column, and so on.
-func statField(t *testing.T, path, idx string, i int) int {
+// firstColumnRows returns the average rows per value of the job index's first
+// column, from its sqlite_stat1 row.
+func firstColumnRows(t *testing.T, path, idx string) int {
 	t.Helper()
 	db, err := sql.Open("sqlite3", "file:"+path+"?mode=ro")
 	require.NoError(t, err)
@@ -112,8 +112,8 @@ func statField(t *testing.T, path, idx string, i int) int {
 	var stat string
 	require.NoError(t, db.QueryRow("SELECT stat FROM sqlite_stat1 WHERE tbl = 'job' AND idx = ?", idx).Scan(&stat))
 	fields := strings.Fields(stat)
-	require.Greater(t, len(fields), i, "stat row %q of %s", stat, idx)
-	n, err := strconv.Atoi(fields[i])
+	require.Greater(t, len(fields), 1, "stat row %q of %s", stat, idx)
+	n, err := strconv.Atoi(fields[1])
 	require.NoError(t, err)
 	return n
 }
@@ -125,14 +125,14 @@ func TestMigration14AnalyzesJobTable(t *testing.T) {
 
 	// Statistics as PRAGMA optimize leaves them (see seedSkewedJobs).
 	execSQL(t, path, "PRAGMA optimize")
-	require.Equal(t, 2001, statField(t, path, "jobs_user_starttime_duration", 1), "sampled statistics")
+	require.Equal(t, 2001, firstColumnRows(t, path, "jobs_user_starttime_duration"), "sampled statistics")
 
 	migrateTo(t, path, 14)
-	assert.Less(t, statField(t, path, "jobs_user_starttime_stats", 1), 100, "covering index: full statistics")
-	assert.Less(t, statField(t, path, "jobs_user_duration_starttime", 1), 100, "other job indexes: full statistics")
-	assert.Equal(t, 2250, statField(t, path, "jobs_jobstate_starttime_duration", 1), "other job indexes: full statistics")
+	assert.Less(t, firstColumnRows(t, path, "jobs_user_starttime_stats"), 100, "covering index: full statistics")
+	assert.Less(t, firstColumnRows(t, path, "jobs_user_duration_starttime"), 100, "other job indexes: full statistics")
+	assert.Equal(t, 2250, firstColumnRows(t, path, "jobs_jobstate_starttime_duration"), "other job indexes: full statistics")
 
 	migrateTo(t, path, 13)
-	assert.Less(t, statField(t, path, "jobs_user_starttime_duration", 1), 100, "down: restored index analysed")
-	assert.Less(t, statField(t, path, "jobs_user_duration_starttime", 1), 100, "down: other statistics kept")
+	assert.Less(t, firstColumnRows(t, path, "jobs_user_starttime_duration"), 100, "down: restored index analysed")
+	assert.Less(t, firstColumnRows(t, path, "jobs_user_duration_starttime"), 100, "down: other statistics kept")
 }
