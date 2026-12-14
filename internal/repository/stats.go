@@ -590,6 +590,16 @@ func (r *JobRepository) AddJobCount(
 	return stats, nil
 }
 
+// HistogramSelection names the job property histograms AddHistograms computes.
+type HistogramSelection struct {
+	Duration, NumNodes, NumCores, NumAccs bool
+}
+
+// Any reports whether at least one histogram is selected.
+func (s HistogramSelection) Any() bool {
+	return s.Duration || s.NumNodes || s.NumCores || s.NumAccs
+}
+
 // AddHistograms augments statistics with distribution histograms for job properties.
 //
 // Generates histogram data for visualization of job duration, node count, core count,
@@ -601,8 +611,9 @@ func (r *JobRepository) AddJobCount(
 //   - filter: Filters to apply to jobs included in histograms
 //   - stat: Statistics struct to augment (modified in-place)
 //   - durationBins: Bin size - "1m", "10m", "1h", "6h", "12h", or "24h" (default)
+//   - sel: Which histograms to compute; the GraphQL resolver passes the requested fields
 //
-// Populates these fields in stat:
+// Populates the fields selected in sel, each with its own query, run in parallel:
 //   - HistDuration: Job duration distribution (zero-padded bins)
 //   - HistNumNodes: Node count distribution
 //   - HistNumCores: Core (hwthread) count distribution
@@ -615,6 +626,7 @@ func (r *JobRepository) AddHistograms(
 	filter []*model.JobFilter,
 	stat *model.JobsStatistics,
 	durationBins *string,
+	sel HistogramSelection,
 ) (*model.JobsStatistics, error) {
 	fq, err := r.RouteFootprintQuery(ctx, filter, nil, false)
 	if err != nil {
@@ -646,43 +658,51 @@ func (r *JobRepository) AddHistograms(
 		targetBinSize = 3600
 	}
 
-	// Run all 4 histogram queries in parallel — each writes a distinct struct field.
+	// Run the selected histogram queries in parallel — each writes a distinct struct field.
 	g, gctx := errgroup.WithContext(ctx)
 
 	value := fmt.Sprintf(`CAST(ROUND(((CASE WHEN job.job_state = 'running' THEN %d - job.start_time ELSE job.duration END) / %d) + 1) as int) as value`, time.Now().Unix(), targetBinSize)
 
-	g.Go(func() error {
-		var err error
-		stat.HistDuration, err = r.jobsDurationStatisticsHistogram(gctx, value, filter, targetBinSize, &targetBinCount)
-		if err != nil {
-			cclog.Warn("Error while loading job statistics histogram: job duration")
-		}
-		return err
-	})
-	g.Go(func() error {
-		var err error
-		stat.HistNumNodes, err = r.jobsStatisticsHistogram(gctx, "job.num_nodes as value", filter)
-		if err != nil {
-			cclog.Warn("Error while loading job statistics histogram: num nodes")
-		}
-		return err
-	})
-	g.Go(func() error {
-		var err error
-		stat.HistNumCores, err = r.jobsStatisticsHistogram(gctx, "job.num_hwthreads as value", filter)
-		if err != nil {
-			cclog.Warn("Error while loading job statistics histogram: num hwthreads")
-		}
-		return err
-	})
-	g.Go(func() error {
-		var err error
-		stat.HistNumAccs, err = r.jobsStatisticsHistogram(gctx, "job.num_acc as value", filter)
-		if err != nil {
-			cclog.Warn("Error while loading job statistics histogram: num acc")
-		}
-		return err
-	})
+	if sel.Duration {
+		g.Go(func() error {
+			var err error
+			stat.HistDuration, err = r.jobsDurationStatisticsHistogram(gctx, value, filter, targetBinSize, &targetBinCount)
+			if err != nil {
+				cclog.Warn("Error while loading job statistics histogram: job duration")
+			}
+			return err
+		})
+	}
+	if sel.NumNodes {
+		g.Go(func() error {
+			var err error
+			stat.HistNumNodes, err = r.jobsStatisticsHistogram(gctx, "job.num_nodes as value", filter)
+			if err != nil {
+				cclog.Warn("Error while loading job statistics histogram: num nodes")
+			}
+			return err
+		})
+	}
+	if sel.NumCores {
+		g.Go(func() error {
+			var err error
+			stat.HistNumCores, err = r.jobsStatisticsHistogram(gctx, "job.num_hwthreads as value", filter)
+			if err != nil {
+				cclog.Warn("Error while loading job statistics histogram: num hwthreads")
+			}
+			return err
+		})
+	}
+	if sel.NumAccs {
+		g.Go(func() error {
+			var err error
+			stat.HistNumAccs, err = r.jobsStatisticsHistogram(gctx, "job.num_acc as value", filter)
+			if err != nil {
+				cclog.Warn("Error while loading job statistics histogram: num acc")
+			}
+			return err
+		})
+	}
 
 	if err := g.Wait(); err != nil {
 		return nil, err
@@ -738,15 +758,12 @@ func (r *JobRepository) AddMetricHistograms(
 		return stat, nil
 	}
 
-	// All other cases: Query and make bins in sqlite directly
-	for _, m := range metrics {
-		metricHisto, err := r.jobsMetricStatisticsHistogram(ctx, m, filter, targetBinCount)
-		if err != nil {
-			cclog.Warnf("Error while loading job metric statistics histogram: %s", m)
-			continue
-		}
-		stat.HistMetrics = append(stat.HistMetrics, metricHisto)
+	// All other cases: bin all metrics in sqlite, in one pass over the rows
+	histos, err := r.jobsMetricStatisticsHistograms(ctx, metrics, filter, targetBinCount)
+	if err != nil {
+		cclog.Warnf("Error while loading job metric statistics histograms: %v", err)
 	}
+	stat.HistMetrics = append(stat.HistMetrics, histos...)
 
 	cclog.Debugf("Timer AddMetricHistograms %s", time.Since(start))
 	return stat, nil
@@ -888,161 +905,165 @@ func (r *JobRepository) jobsDurationStatisticsHistogram(
 	return points, nil
 }
 
-// jobsMetricStatisticsHistogram generates a metric histogram using footprint data from completed jobs.
-//
-// Values are normalized to the metric's peak value and distributed into bins. The algorithm
-// is based on SQL histogram generation techniques, extracting metric values from JSON footprint
-// and computing bin assignments in SQL.
-//
-// Parameters:
-//   - metric: Metric name (e.g., "cpu_load", "mem_used")
-//   - filters: Job filters to apply
-//   - bins: Number of bins to generate
-//
-// Returns MetricHistoPoints with metric name, unit, footprint stat type, and binned data.
-//
-// Algorithm:
-//  1. Determine peak value from cluster configuration (filtered cluster or max across all)
-//  2. Generate SQL that extracts footprint value, normalizes to [0,1], multiplies by bin count
-//  3. Pre-initialize bins with min/max ranges based on peak value
-//  4. Query database for counts per bin
-//  5. Match results to pre-initialized bins
-//
-// Special handling: Values exactly equal to peak are forced into the last bin by multiplying
-// peak by 0.999999999 to avoid creating an extra bin.
-func (r *JobRepository) jobsMetricStatisticsHistogram(
-	ctx context.Context,
-	metric string,
-	filters []*model.JobFilter,
-	bins *int,
-) (*model.MetricHistoPoints, error) {
-	// The metric name is interpolated into the json_extract() path of the SQL
-	// below. SQLite parses double-quoted strings as literals, so reject anything
-	// that is not a plain metric identifier to prevent SQL injection.
-	if !validMetricName.MatchString(metric) {
-		return nil, fmt.Errorf("invalid metric name: %q", metric)
-	}
+// metricHistogramSpec holds what binning one metric needs: the footprint key,
+// the peak that bounds the bins, and the unit and footprint stat for the result.
+type metricHistogramSpec struct {
+	metric, unit, stat string
+	peak               float64
+}
 
-	// Peak value defines the upper bound for binning: values are distributed across
-	// bins from 0 to peak. First try to get peak from filtered cluster, otherwise
-	// scan all clusters to find the maximum peak value.
-	var metricConfig *schema.MetricConfig
-	var peak float64
-	var unit string
-	var footprintStat string
-
-	// Try to get metric config from filtered cluster
+// newMetricHistogramSpec resolves the peak, unit and footprint stat of metric:
+// from the cluster of an equality cluster filter if that cluster configures the
+// metric, otherwise the largest peak over all clusters.
+func newMetricHistogramSpec(metric string, filters []*model.JobFilter) metricHistogramSpec {
+	s := metricHistogramSpec{metric: metric}
 	for _, f := range filters {
-		if f.Cluster != nil {
-			metricConfig = archive.GetMetricConfig(*f.Cluster.Eq, metric)
-			peak = metricConfig.Peak
-			unit = metricConfig.Unit.Prefix + metricConfig.Unit.Base
-			footprintStat = metricConfig.Footprint
-			cclog.Debugf("Cluster %s filter found with peak %f for %s", *f.Cluster.Eq, peak, metric)
+		if f.Cluster != nil && f.Cluster.Eq != nil {
+			if mc := archive.GetMetricConfig(*f.Cluster.Eq, metric); mc != nil {
+				s.peak = mc.Peak
+				s.unit = mc.Unit.Prefix + mc.Unit.Base
+				s.stat = mc.Footprint
+			}
 		}
 	}
 
-	// If no cluster filter or peak not found, find largest peak across all clusters
-	// This ensures histogram can accommodate all possible values
-	if peak == 0.0 {
+	if s.peak == 0.0 {
 		for _, c := range archive.Clusters {
 			for _, m := range c.MetricConfig {
 				if m.Name == metric {
-					if m.Peak > peak {
-						peak = m.Peak
+					if m.Peak > s.peak {
+						s.peak = m.Peak
 					}
-					if unit == "" {
-						unit = m.Unit.Prefix + m.Unit.Base
+					if s.unit == "" {
+						s.unit = m.Unit.Prefix + m.Unit.Base
 					}
-					if footprintStat == "" {
-						footprintStat = m.Footprint
+					if s.stat == "" {
+						s.stat = m.Footprint
 					}
 				}
 			}
 		}
 	}
+	return s
+}
 
-	// Construct SQL histogram bins using normalized values.
-	// Algorithm based on: https://jereze.com/code/sql-histogram/ (modified)
+// jobsMetricStatisticsHistograms bins the footprint values of completed jobs for
+// all metrics in one pass over the matching rows.
+//
+// The query returns each metric's footprint value once per job and the bins are
+// counted in Go, so the table, the footprint JSON and each value are read once
+// instead of once per metric (and several times per row in a SQL bin expression).
+//
+// Values are normalized to each metric's peak: bin = int(value / peak * bins) + 1,
+// truncated toward zero as SQL's CAST does. A value equal to the peak goes into the
+// last bin; missing values and values above the peak are not counted.
+//
+// Metrics with an invalid name are skipped with a warning.
+func (r *JobRepository) jobsMetricStatisticsHistograms(
+	ctx context.Context,
+	metrics []string,
+	filters []*model.JobFilter,
+	bins *int,
+) ([]*model.MetricHistoPoints, error) {
 	start := time.Now()
+	if *bins <= 0 {
+		return nil, fmt.Errorf("invalid number of metric bins: %d", *bins)
+	}
 
-	// Bin calculation formula:
-	//   bin_number = CAST( (value / peak) * num_bins AS INTEGER ) + 1
-	// Special case: value == peak would create bin N+1, so we test for equality
-	// and multiply peak by 0.999999999 to force it into bin N.
-	binQuery := fmt.Sprintf(`CAST(
-		((case when json_extract(footprint, "$.%s") = %f then %f*0.999999999 else json_extract(footprint, "$.%s") end) / %f)
-		* %v as INTEGER )`,
-		(metric + "_" + footprintStat), peak, peak, (metric + "_" + footprintStat), peak, *bins)
+	// The metric name is interpolated into the json_extract() path of the SQL
+	// below, so reject anything that is not a plain metric identifier.
+	specs := make([]metricHistogramSpec, 0, len(metrics))
+	for _, m := range metrics {
+		if !validMetricName.MatchString(m) {
+			cclog.Warnf("Error while loading job metric statistics histogram: invalid metric name %q", m)
+			continue
+		}
+		specs = append(specs, newMetricHistogramSpec(m, filters))
+	}
+	if len(specs) == 0 {
+		return nil, nil
+	}
 
-	mainQuery := sq.Select(
-		fmt.Sprintf(`%s + 1 as bin`, binQuery),
-		`count(*) as count`,
-	).From("job").Where(
-		"JSON_VALID(footprint)",
-	).Where(fmt.Sprintf(`json_extract(footprint, "$.%s") is not null and json_extract(footprint, "$.%s") <= %f`, (metric + "_" + footprintStat), (metric + "_" + footprintStat), peak))
-
-	mainQuery, qerr := SecurityCheck(ctx, mainQuery)
+	values := make([]string, len(specs))
+	for i, s := range specs {
+		values[i] = fmt.Sprintf(`json_extract(footprint, '$.%s_%s')`, s.metric, s.stat)
+	}
+	query, qerr := SecurityCheck(ctx, sq.Select(values...).From("job").Where("JSON_VALID(footprint)"))
 	if qerr != nil {
 		return nil, qerr
 	}
-
 	for _, f := range filters {
-		mainQuery = BuildWhereClause(f, mainQuery)
+		query = BuildWhereClause(f, query)
 	}
 
-	mainQuery = mainQuery.GroupBy("bin").OrderBy("bin")
-
-	rows, err := mainQuery.RunWith(r.DB).QueryContext(ctx)
+	rows, err := query.RunWith(r.DB).QueryContext(ctx)
 	if err != nil {
-		cclog.Errorf("Error while running mainQuery: %s", err)
+		cclog.Errorf("Error while running metric histogram query: %s", err)
 		return nil, err
 	}
 	defer rows.Close()
 
-	// Pre-initialize bins with calculated min/max ranges.
-	// Example: peak=1000, bins=10 -> bin 1=[0,100), bin 2=[100,200), ..., bin 10=[900,1000]
-	points := make([]*model.MetricHistoPoint, 0, *bins)
-	binStep := int(peak) / *bins
-	for i := 1; i <= *bins; i++ {
-		binMin := (binStep * (i - 1))
-		binMax := (binStep * i)
-		idx := i
-		epoint := model.MetricHistoPoint{Bin: &idx, Count: 0, Min: &binMin, Max: &binMax}
-		points = append(points, &epoint)
+	counts := make([][]int, len(specs))
+	for i := range counts {
+		counts[i] = make([]int, *bins)
 	}
-
-	// Build a map from bin number to slice index for O(1) lookup.
-	binMap := make(map[int]int, len(points))
-	for i, p := range points {
-		if p.Bin != nil {
-			binMap[*p.Bin] = i
-		}
+	vals := make([]any, len(specs))
+	dest := make([]any, len(specs))
+	for i := range vals {
+		dest[i] = &vals[i]
 	}
-
-	// Match query results to pre-initialized bins using map lookup.
 	for rows.Next() {
-		rpoint := model.MetricHistoPoint{}
-		if err := rows.Scan(&rpoint.Bin, &rpoint.Count); err != nil {
-			cclog.Warnf("Error while scanning rows for %s", metric)
+		if err := rows.Scan(dest...); err != nil {
+			cclog.Warn("Error while scanning metric histogram rows")
 			return nil, err
 		}
-
-		if rpoint.Bin != nil {
-			if idx, ok := binMap[*rpoint.Bin]; ok {
-				points[idx].Count = rpoint.Count
+		for i, v := range vals {
+			// Only numbers are binned: SQL NULL (missing key) and JSON text are skipped,
+			// as the SQL comparison with the peak skipped them.
+			var x float64
+			switch n := v.(type) {
+			case float64:
+				x = n
+			case int64:
+				x = float64(n)
+			default:
+				continue
+			}
+			// A metric without a configured peak bins nothing, as the SQL division by zero did.
+			peak := specs[i].peak
+			if peak <= 0 || x > peak {
+				continue
+			}
+			if x == peak {
+				x = peak * 0.999999999
+			}
+			if b := int((x/peak)*float64(*bins)) + 1; b >= 1 && b <= *bins {
+				counts[i][b-1]++
 			}
 		}
 	}
-
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
-	result := model.MetricHistoPoints{Metric: metric, Unit: unit, Stat: &footprintStat, Data: points}
+	// Bins with min/max ranges.
+	// Example: peak=1000, bins=10 -> bin 1=[0,100), bin 2=[100,200), ..., bin 10=[900,1000]
+	result := make([]*model.MetricHistoPoints, 0, len(specs))
+	for i, s := range specs {
+		points := make([]*model.MetricHistoPoint, 0, *bins)
+		binStep := int(s.peak) / *bins
+		for b := 1; b <= *bins; b++ {
+			binMin := binStep * (b - 1)
+			binMax := binStep * b
+			idx := b
+			points = append(points, &model.MetricHistoPoint{Bin: &idx, Count: counts[i][b-1], Min: &binMin, Max: &binMax})
+		}
+		stat := s.stat
+		result = append(result, &model.MetricHistoPoints{Metric: s.metric, Unit: s.unit, Stat: &stat, Data: points})
+	}
 
-	cclog.Debugf("Timer jobsStatisticsHistogram %s", time.Since(start))
-	return &result, nil
+	cclog.Debugf("Timer jobsMetricStatisticsHistograms %s", time.Since(start))
+	return result, nil
 }
 
 // runningJobsMetricStatisticsHistogram generates metric histograms for running jobs using live data.

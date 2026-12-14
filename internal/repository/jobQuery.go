@@ -44,7 +44,9 @@ const (
 //   - order: Optional sorting specification (column or footprint field)
 //
 // Returns a slice of jobs matching the criteria, or an error if the query fails.
-// The function enforces role-based access control through SecurityCheck.
+// The function enforces role-based access control through SecurityCheck, or,
+// for a page of a manager's jobs, through the same predicate split into branches
+// (see managerJobListQuery).
 func (r *JobRepository) QueryJobs(
 	ctx context.Context,
 	filters []*model.JobFilter,
@@ -72,9 +74,111 @@ func (r *JobRepository) QueryJobsRouted(
 		return r.queryJobsByIDs(ctx, fq, page)
 	}
 
+	query, err := jobListQuery(ctx, fq, page)
+	if err != nil {
+		return nil, err
+	}
+
+	jobs, err := r.scanJobs(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	fq.applyLive(jobs)
+	return jobs, nil
+}
+
+// jobListQuery builds the SELECT of QueryJobsRouted.
+func jobListQuery(ctx context.Context, fq *FootprintQuery, page *model.PageRequest) (sq.SelectBuilder, error) {
+	if mergesManagerList(ctx, fq, page) {
+		return managerJobListQuery(GetUserFromContext(ctx), fq, page)
+	}
+	return singleJobListQuery(ctx, fq, page)
+}
+
+// maxMergedProjects is the most distinct projects of a manager whose job list is
+// merged from one branch per project (see managerJobListQuery). Above it the
+// single query is used.
+const maxMergedProjects = 32
+
+// mergesManagerList reports whether jobListQuery builds a job list with
+// managerJobListQuery: a page of the jobs of a user with accessProjects (a
+// manager with projects), not pinned to one user or project by an eq filter,
+// sorted by start_time or duration, with no state filter or one state other
+// than running, without tag or id filters, and for at most maxMergedProjects
+// distinct projects.
+func mergesManagerList(ctx context.Context, fq *FootprintQuery, page *model.PageRequest) bool {
+	if page == nil || page.ItemsPerPage == -1 || !orderedByUserIndex(fq.Order) {
+		return false
+	}
+	user := GetUserFromContext(ctx)
+	if access, _ := jobAccessOf(user); access != accessProjects {
+		return false
+	}
+	for _, f := range fq.Filters {
+		if f == nil {
+			continue
+		}
+		if f.User != nil && f.User.Eq != nil || f.Project != nil && f.Project.Eq != nil ||
+			f.Tags != nil || f.DbID != nil ||
+			len(f.State) > 1 || len(f.State) == 1 && f.State[0] == schema.JobStateRunning {
+			return false
+		}
+	}
+	return len(distinctProjects(user)) <= maxMergedProjects
+}
+
+// managerJobListQuery builds a page of a manager's jobs as one query per branch
+// of splitProjectAccess, combined with UNION ALL. Each branch is pinned to one
+// project or one user, so it walks that project's or user's index in sort order
+// (with the state hint, see buildWhereClause), and SQLite merges the branches and
+// stops after the page. With a state filter, the single query reads every job of the
+// projects in that state from the table and sorts them, so its cost grows with
+// the projects' jobs in that state. Rows with equal sort values may come in
+// another order than from the single query; neither order is defined.
+func managerJobListQuery(user *schema.User, fq *FootprintQuery, page *model.PageRequest) (sq.SelectBuilder, error) {
+	var none sq.SelectBuilder
+	offset, limit, err := pageBounds(page)
+	if err != nil {
+		return none, err
+	}
+	var dir string
+	switch fq.Order.Order {
+	case model.SortDirectionEnumAsc:
+		dir = "ASC"
+	case model.SortDirectionEnumDesc:
+		dir = "DESC"
+	default:
+		return none, errors.New("invalid sorting order for column")
+	}
+
+	branch := func(scope sq.Sqlizer) sq.SelectBuilder {
+		q := sq.Select(jobColumns...).From("job").Where(scope)
+		for _, f := range fq.Filters {
+			q = buildWhereClause(f, q, true)
+		}
+		return q
+	}
+	scopes := splitProjectAccess(user)
+	query := branch(scopes[0])
+	for _, scope := range scopes[1:] {
+		s, args, err := branch(scope).ToSql()
+		if err != nil {
+			return none, err
+		}
+		query = query.Suffix("UNION ALL "+s, args...)
+	}
+	// The ORDER BY of a compound SELECT names result columns, which are unqualified.
+	// orderedByUserIndex allows only start_time and duration here.
+	return query.Suffix(fmt.Sprintf("ORDER BY %s %s LIMIT %d OFFSET %d",
+		toSnakeCase(fq.Order.Field), dir, limit, offset)), nil
+}
+
+// singleJobListQuery builds the SELECT of QueryJobsRouted as one query with the
+// security predicate of SecurityCheck.
+func singleJobListQuery(ctx context.Context, fq *FootprintQuery, page *model.PageRequest) (sq.SelectBuilder, error) {
 	query, qerr := SecurityCheck(ctx, sq.Select(jobColumns...).From("job"))
 	if qerr != nil {
-		return nil, qerr
+		return query, qerr
 	}
 
 	if order := fq.Order; order != nil {
@@ -86,7 +190,7 @@ func (r *JobRepository) QueryJobsRouted(
 			case model.SortDirectionEnumDesc:
 				query = query.OrderBy(fmt.Sprintf("job.%s DESC", field))
 			default:
-				return nil, errors.New("invalid sorting order for column")
+				return query, errors.New("invalid sorting order for column")
 			}
 		} else {
 			// Order by footprint JSON field values
@@ -97,7 +201,7 @@ func (r *JobRepository) QueryJobsRouted(
 			case model.SortDirectionEnumDesc:
 				query = query.OrderBy(fmt.Sprintf("JSON_EXTRACT(footprint, \"$.%s\") DESC", field))
 			default:
-				return nil, errors.New("invalid sorting order for footprint")
+				return query, errors.New("invalid sorting order for footprint")
 			}
 		}
 	}
@@ -105,21 +209,16 @@ func (r *JobRepository) QueryJobsRouted(
 	if page != nil && page.ItemsPerPage != -1 {
 		offset, limit, err := pageBounds(page)
 		if err != nil {
-			return nil, err
+			return query, err
 		}
 		query = query.Offset(offset).Limit(limit)
 	}
 
+	stateHint := orderedByUserIndex(fq.Order) && pinsUserOrProject(ctx, fq.Filters)
 	for _, f := range fq.Filters {
-		query = BuildWhereClause(f, query)
+		query = buildWhereClause(f, query, stateHint)
 	}
-
-	jobs, err := r.scanJobs(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	fq.applyLive(jobs)
-	return jobs, nil
+	return query, nil
 }
 
 // pageBounds converts a page request into an SQL offset and limit.
@@ -259,30 +358,76 @@ func (r *JobRepository) CountJobsRouted(
 //   - Manager role: Access to jobs in managed projects plus own jobs
 //   - User role: Access only to own jobs
 //
-// Returns an error if the user is nil or has no recognized roles.
+// Returns an error if the user is nil or has no recognized roles. The rules are
+// decided by jobAccessOf.
 func SecurityCheckWithUser(user *schema.User, query sq.SelectBuilder) (sq.SelectBuilder, error) {
-	if user == nil {
-		var qnil sq.SelectBuilder
-		return qnil, fmt.Errorf("user context is nil")
-	}
-
-	switch {
-	case len(user.Roles) == 1 && user.HasRole(schema.RoleAPI):
+	access, err := jobAccessOf(user)
+	switch access {
+	case accessAll:
 		return query, nil
-	case user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport}):
-		return query, nil
-	case user.HasRole(schema.RoleManager):
-		if len(user.Projects) != 0 {
-			return query.Where(sq.Or{sq.Eq{"job.project": user.Projects}, sq.Eq{"job.hpc_user": user.Username}}), nil
+	case accessProjects:
+		return query.Where(sq.Or{sq.Eq{"job.project": user.Projects}, sq.Eq{"job.hpc_user": user.Username}}), nil
+	case accessOwn:
+		if user.HasRole(schema.RoleManager) {
+			cclog.Debugf("Manager '%s' has no assigned projects, restricting to personal jobs", user.Username)
 		}
-		cclog.Debugf("Manager '%s' has no assigned projects, restricting to personal jobs", user.Username)
-		return query.Where("job.hpc_user = ?", user.Username), nil
-	case user.HasRole(schema.RoleUser):
 		return query.Where("job.hpc_user = ?", user.Username), nil
 	default:
 		var qnil sq.SelectBuilder
-		return qnil, fmt.Errorf("user has no or unknown roles")
+		return qnil, err
 	}
+}
+
+// jobAccess says which jobs a user may see.
+type jobAccess int
+
+const (
+	accessNone     jobAccess = iota // no user, or no known role
+	accessAll                       // the API role alone, admin, support
+	accessProjects                  // a manager with projects: the projects' jobs and own jobs
+	accessOwn                       // a user, or a manager without projects: own jobs
+)
+
+// jobAccessOf decides which jobs a user may see, for SecurityCheckWithUser and
+// for the job list builders that choose a query shape by it (pinsUserOrProject,
+// mergesManagerList). The first matching rule wins. With an error it returns
+// accessNone.
+func jobAccessOf(user *schema.User) (jobAccess, error) {
+	switch {
+	case user == nil:
+		return accessNone, fmt.Errorf("user context is nil")
+	case len(user.Roles) == 1 && user.HasRole(schema.RoleAPI):
+		return accessAll, nil
+	case user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport}):
+		return accessAll, nil
+	case user.HasRole(schema.RoleManager) && len(user.Projects) != 0:
+		return accessProjects, nil
+	case user.HasRole(schema.RoleManager), user.HasRole(schema.RoleUser):
+		return accessOwn, nil
+	default:
+		return accessNone, fmt.Errorf("user has no or unknown roles")
+	}
+}
+
+// splitProjectAccess is the accessProjects predicate of SecurityCheckWithUser,
+// job.project IN (...) OR job.hpc_user = ?, split into disjoint predicates, one
+// per UNION ALL branch: one per distinct project without the user's own jobs,
+// then one for all of the user's own jobs. They are disjoint because hpc_user and
+// project are NOT NULL.
+func splitProjectAccess(user *schema.User) []sq.Sqlizer {
+	projects := distinctProjects(user)
+	scopes := make([]sq.Sqlizer, 0, len(projects)+1)
+	for _, p := range projects {
+		scopes = append(scopes, sq.And{sq.Eq{"job.project": p}, sq.NotEq{"job.hpc_user": user.Username}})
+	}
+	return append(scopes, sq.Eq{"job.hpc_user": user.Username})
+}
+
+// distinctProjects returns the user's projects sorted and without duplicates.
+func distinctProjects(user *schema.User) []string {
+	projects := slices.Clone(user.Projects)
+	slices.Sort(projects)
+	return slices.Compact(projects)
 }
 
 // SecurityCheck extracts the user from the context and applies role-based access
@@ -297,6 +442,43 @@ func SecurityCheck(ctx context.Context, query sq.SelectBuilder) (sq.SelectBuilde
 // time ranges, resource usage, tags, and JSON field searches in meta_data,
 // footprint, and resources columns.
 func BuildWhereClause(filter *model.JobFilter, query sq.SelectBuilder) sq.SelectBuilder {
+	return buildWhereClause(filter, query, false)
+}
+
+// orderedByUserIndex reports whether a job list is sorted by a column that the
+// user and project indexes hold right after hpc_user or project: start_time or
+// duration. Other sorts need a sort step anyway.
+func orderedByUserIndex(order *model.OrderByInput) bool {
+	if order == nil || order.Type != "col" {
+		return false
+	}
+	f := toSnakeCase(order.Field)
+	return f == "start_time" || f == "duration"
+}
+
+// pinsUserOrProject reports whether a job query is limited to one user or one
+// project by equality: a user or project eq filter, or the security predicate of
+// a user with accessOwn (see jobAccessOf).
+func pinsUserOrProject(ctx context.Context, filters []*model.JobFilter) bool {
+	for _, f := range filters {
+		if f != nil && (f.User != nil && f.User.Eq != nil || f.Project != nil && f.Project.Eq != nil) {
+			return true
+		}
+	}
+	access, _ := jobAccessOf(GetUserFromContext(ctx))
+	return access == accessOwn
+}
+
+// buildWhereClause is BuildWhereClause. With stateHint, a single state other than
+// running is written as +job.job_state, which no index can use. The planner only
+// knows average rows per value: with sampled statistics a user looks as selective
+// as a job state, so a sorted list of one user walks a job_state index through
+// everyone's jobs; with full statistics a (job_state, hpc_user) lookup looks
+// cheapest, which sorts all of a heavy user's jobs in that state. Without the
+// state index, a sorted list of one user or project walks that user's or
+// project's index in sort order and stops at the end of the page. running keeps
+// its literal term, which the partial indexes need.
+func buildWhereClause(filter *model.JobFilter, query sq.SelectBuilder, stateHint bool) sq.SelectBuilder {
 	// Primary Key
 	if filter.DbID != nil {
 		query = buildDbIDCondition(filter.DbID, query)
@@ -316,7 +498,11 @@ func BuildWhereClause(filter *model.JobFilter, query sq.SelectBuilder) sq.Select
 			// Inline literal value so SQLite can match partial indexes (WHERE job_state = 'running').
 			// Safe: values come from validated GraphQL enum (model.JobState).
 			singleStat := string(filter.State[0])
-			query = query.Where(fmt.Sprintf("job.job_state = '%s'", singleStat))
+			col := "job.job_state"
+			if stateHint && filter.State[0] != schema.JobStateRunning {
+				col = "+job.job_state"
+			}
+			query = query.Where(fmt.Sprintf("%s = '%s'", col, singleStat))
 		} else {
 			states := make([]string, len(filter.State))
 			for i, val := range filter.State {

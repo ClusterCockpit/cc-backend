@@ -1,12 +1,15 @@
 # `cc-backend` version 1.6.0
 
-Supports job archive version 3 and database version 12.
+Supports job archive version 3 and database version 14.
 
 This release replaces the browser session implementation and requires a database
-migration to version 12. Run `./cc-backend -migrate-db` after upgrading; the new
+migration to version 14. Run `./cc-backend -migrate-db` after upgrading; the new
 `sessions` table is created automatically (a fresh `-init-db` also creates it).
 Existing login sessions are invalidated by the upgrade, so users have to log in
-again once.
+again once. The migration also builds a new index on the `job` table and
+recomputes the job table's query planner statistics (`ANALYZE job`): on a
+database with 17 million jobs this took about 2.5 minutes for the index, 2.3
+minutes for the statistics and 2.4 GB of disk space in our tests.
 
 **Two configuration changes are mandatory before starting 1.6.0:**
 
@@ -186,8 +189,56 @@ For release specific notes visit the [ClusterCockpit Documentation](https://clus
   against the internal metric store use the per-buffer aggregates whenever that
   gives the same result as reading the series, instead of reading every sample.
 
+### Database performance
+
+- **User view statistics in two requests**: The user view loads its totals with
+  the duration and node histograms, and its metric histograms, as two separate
+  GraphQL operations. Each has its own request timeout and error state, so a
+  failing metric histogram no longer hides the totals. No request is sent before
+  the filters are applied, and none for metric histograms while no metric is
+  selected.
+- **Job property histograms on demand**: `jobsStatistics` computes only the
+  requested `histDuration`, `histNumNodes`, `histNumCores` and `histNumAccs`
+  instead of all four (the user view requests two).
+- **Metric histograms in one pass**: The metric histograms of finished jobs are
+  computed in one query over the matching jobs, with the bins counted in Go,
+  instead of one query per metric. The bins are unchanged.
+- **Covering index for per-user job queries (migration 14)**: The new index
+  `jobs_user_starttime_stats` on `(hpc_user, start_time, duration, job_state,
+  num_nodes, num_hwthreads, num_acc, cluster, project, footprint)` answers the
+  user view's statistics and histograms, and filtered per-user job counts, from
+  the index alone, for the admin, user and manager roles. It replaces its prefix
+  `jobs_user_starttime_duration` (`jobs_user_starttime` on databases migrated by
+  pre-release builds). In our tests the cold user view of a user with about
+  250,000 jobs went from 13–16 s to 2–3 s; job inserts and the periodic duration
+  update of running jobs became 2–4 % slower. The migration ends with a full
+  `ANALYZE job` instead of `PRAGMA optimize`, which would have replaced existing
+  statistics by sampled ones.
+- **State-filtered job lists**: A job list of one user or one project (the user
+  page, a user's own jobs, a project filter) filtered by one job state other
+  than `running` and sorted by start time or duration now walks that user's or
+  project's index in sort order instead of a job state index. Depending on the
+  planner statistics, the state index either scanned other users' jobs (13 s
+  cold in our tests for a user with 134 jobs) or sorted all of a user's jobs in
+  that state for every page and for the next-page check (1–2.5 s warm, 23–29 s
+  cold for a user with 250,000 jobs). Both now take milliseconds; a state that a
+  user with 250,000 jobs has rarely or never takes up to 75 ms (1.4 s cold).
+- **Manager job lists**: The job list of a manager with projects (the Jobs
+  view), sorted by start time or duration, with no state filter or one job state
+  other than `running`, now reads each managed project and the manager's own
+  jobs in sort order and merges them. Filtered by one state, it read every job
+  of the projects in that state from the table and sorted them, for every page
+  and for the next-page check; it now stops after the page. The job count is
+  unchanged. Lists with a tag filter, several states, `running`, another sort
+  or more than 32 projects keep the single query. Jobs with equal sort values
+  may come in a different order than before.
+
 ### Bug fixes
 
+- **Metric histogram panics**: `jobsStatistics` with metric histograms panicked
+  for a cluster filter other than `eq`, and for a filtered cluster that does not
+  configure the requested metric. A non-positive `numMetricBins` is now rejected
+  with an error instead of a panic.
 - **Footprint minimum**: The `min` footprint statistic of running jobs was always
   0 or less, because the per-node fold started at 0.
 - **Subcluster footprint statistic**: A subcluster-specific footprint statistic
