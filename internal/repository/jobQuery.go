@@ -87,6 +87,110 @@ func (r *JobRepository) QueryJobsRouted(
 
 // jobListQuery builds the SELECT of QueryJobsRouted.
 func jobListQuery(ctx context.Context, fq *FootprintQuery, page *model.PageRequest) (sq.SelectBuilder, error) {
+	if projects := mergedManagerProjects(ctx, fq, page); projects != nil {
+		return managerJobListQuery(GetUserFromContext(ctx).Username, projects, fq, page)
+	}
+	return singleJobListQuery(ctx, fq, page)
+}
+
+// maxMergedProjects is the most projects of a manager whose job list is merged
+// from one query per project (see managerJobListQuery). Above it the single
+// query is used.
+const maxMergedProjects = 32
+
+// mergedManagerProjects returns the distinct projects of a manager whose job
+// list jobListQuery builds with managerJobListQuery, or nil. That is a page of
+// the jobs a manager with projects may see (the manager case of
+// SecurityCheckWithUser), not pinned to one user or project by an eq filter,
+// sorted by start_time or duration, with no state filter or one state other
+// than running, and without tag or id filters.
+func mergedManagerProjects(ctx context.Context, fq *FootprintQuery, page *model.PageRequest) []string {
+	user := GetUserFromContext(ctx)
+	if user == nil || page == nil || page.ItemsPerPage == -1 || !orderedByUserIndex(fq.Order) {
+		return nil
+	}
+	// The role order of SecurityCheckWithUser.
+	if len(user.Roles) == 1 && user.HasRole(schema.RoleAPI) ||
+		user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport}) ||
+		!user.HasRole(schema.RoleManager) || len(user.Projects) == 0 {
+		return nil
+	}
+	for _, f := range fq.Filters {
+		if f == nil {
+			continue
+		}
+		if f.User != nil && f.User.Eq != nil || f.Project != nil && f.Project.Eq != nil ||
+			f.Tags != nil || f.DbID != nil ||
+			len(f.State) > 1 || len(f.State) == 1 && f.State[0] == schema.JobStateRunning {
+			return nil
+		}
+	}
+	projects := slices.Clone(user.Projects)
+	slices.Sort(projects)
+	projects = slices.Compact(projects)
+	if len(projects) > maxMergedProjects {
+		return nil
+	}
+	return projects
+}
+
+// managerJobListQuery builds a page of a manager's jobs as one query per project
+// without the manager's own jobs, plus one query for all of the manager's own
+// jobs, combined with UNION ALL. The parts are disjoint (hpc_user and project are
+// NOT NULL), and together they are the manager case of SecurityCheckWithUser,
+// job.project IN (...) OR job.hpc_user = ?. Each part is pinned to one project or
+// one user, so it walks that project's or user's index in sort order (with the
+// state hint, see buildWhereClause), and SQLite merges the parts and stops after
+// the page. With a state filter, the single query reads every job of the
+// projects in that state from the table and sorts them, so its cost grows with
+// the projects' jobs in that state. Rows with equal sort values may come in
+// another order than from the single query; neither order is defined.
+func managerJobListQuery(username string, projects []string, fq *FootprintQuery, page *model.PageRequest) (sq.SelectBuilder, error) {
+	var none sq.SelectBuilder
+	offset, limit, err := pageBounds(page)
+	if err != nil {
+		return none, err
+	}
+	var dir string
+	switch fq.Order.Order {
+	case model.SortDirectionEnumAsc:
+		dir = "ASC"
+	case model.SortDirectionEnumDesc:
+		dir = "DESC"
+	default:
+		return none, errors.New("invalid sorting order for column")
+	}
+
+	part := func(scope sq.Sqlizer) sq.SelectBuilder {
+		q := sq.Select(jobColumns...).From("job").Where(scope)
+		for _, f := range fq.Filters {
+			q = buildWhereClause(f, q, true)
+		}
+		return q
+	}
+	scopes := make([]sq.Sqlizer, 0, len(projects)+1)
+	for _, p := range projects {
+		scopes = append(scopes, sq.And{sq.Eq{"job.project": p}, sq.NotEq{"job.hpc_user": username}})
+	}
+	scopes = append(scopes, sq.Eq{"job.hpc_user": username})
+
+	query := part(scopes[0])
+	for _, scope := range scopes[1:] {
+		s, args, err := part(scope).ToSql()
+		if err != nil {
+			return none, err
+		}
+		query = query.Suffix("UNION ALL "+s, args...)
+	}
+	// The ORDER BY of a compound SELECT names result columns, which are unqualified.
+	// orderedByUserIndex allows only start_time and duration here.
+	return query.Suffix(fmt.Sprintf("ORDER BY %s %s LIMIT %d OFFSET %d",
+		toSnakeCase(fq.Order.Field), dir, limit, offset)), nil
+}
+
+// singleJobListQuery builds the SELECT of QueryJobsRouted as one query with the
+// security predicate of SecurityCheck.
+func singleJobListQuery(ctx context.Context, fq *FootprintQuery, page *model.PageRequest) (sq.SelectBuilder, error) {
 	query, qerr := SecurityCheck(ctx, sq.Select(jobColumns...).From("job"))
 	if qerr != nil {
 		return query, qerr

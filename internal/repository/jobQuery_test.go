@@ -11,11 +11,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ClusterCockpit/cc-backend/internal/config"
 	"github.com/ClusterCockpit/cc-backend/internal/graph/model"
 	"github.com/ClusterCockpit/cc-lib/v2/schema"
+	sq "github.com/Masterminds/squirrel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -65,7 +69,8 @@ func TestJobListStateHint(t *testing.T) {
 		{"project filter, duration", admin, stateFilters("", "pb", completed), sortBy("duration"), "+job.job_state = 'completed'"},
 		{"role user, own jobs", user, stateFilters("", "", completed), sortBy("startTime"), "+job.job_state = 'completed'"},
 		{"all users", admin, stateFilters("", "", completed), sortBy("startTime"), " job.job_state = 'completed'"},
-		{"manager's projects", manager, stateFilters("", "", completed), sortBy("startTime"), " job.job_state = 'completed'"},
+		{"manager's projects, merged parts", manager, stateFilters("", "", completed), sortBy("startTime"), "+job.job_state = 'completed'"},
+		{"manager's projects, one query", manager, stateFilters("", "", completed), sortBy("numNodes"), " job.job_state = 'completed'"},
 		{"running keeps the partial indexes", admin, stateFilters("u001", "", running), sortBy("startTime"), " job.job_state = 'running'"},
 		{"sort not in the user index", admin, stateFilters("u001", "", completed), sortBy("numNodes"), " job.job_state = 'completed'"},
 		{"several states", admin, stateFilters("u001", "", completed, schema.JobStateFailed), sortBy("startTime"), " job.job_state IN (?,?)"},
@@ -100,12 +105,17 @@ func explain(t *testing.T, path, query string, args []any) string {
 // loadStat1 replaces the job table's planner statistics by those in
 // testdata/stat1-2m-<regime>.txt: the statistics of a synthetic database with 2
 // million jobs, 7000 users and 8 job states, as PRAGMA optimize leaves them
-// (sampled) and as ANALYZE does (full). The planner reads only these.
+// (sampled) and as ANALYZE does (full). The planner reads only these. Regime
+// "none" removes them, as on a database that was never analysed.
 func loadStat1(t *testing.T, path, regime string) {
 	t.Helper()
+	stmts := []string{"DELETE FROM sqlite_stat1 WHERE tbl = 'job'"}
+	if regime == "none" {
+		execSQL(t, path, stmts...)
+		return
+	}
 	b, err := os.ReadFile(filepath.Join("testdata", "stat1-2m-"+regime+".txt"))
 	require.NoError(t, err)
-	stmts := []string{"DELETE FROM sqlite_stat1 WHERE tbl = 'job'"}
 	for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 		idx, stat, ok := strings.Cut(l, "|")
 		require.True(t, ok, l)
@@ -159,4 +169,220 @@ func TestJobListStateHintPlan(t *testing.T) {
 			}
 		}
 	}
+}
+
+func managerCtx(projects ...string) context.Context {
+	return roleCtx("mgr", []string{"user", "manager"}, projects)
+}
+
+// When the job list of a manager is merged from one query per project.
+func TestManagerJobListScope(t *testing.T) {
+	completed, running := schema.JobStateCompleted, schema.JobStateRunning
+	page := &model.PageRequest{ItemsPerPage: 10, Page: 1}
+	many := make([]string, maxMergedProjects+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("p%03d", i)
+	}
+	tag := []string{"1"}
+	for _, c := range []struct {
+		name    string
+		ctx     context.Context
+		filters []*model.JobFilter
+		order   *model.OrderByInput
+		page    *model.PageRequest
+		parts   int // 0: the single query
+	}{
+		{"no filter", managerCtx("pa", "o'q", "pa"), nil, sortBy("startTime"), page, 3},
+		{"one state", managerCtx("pa", "o'q"), stateFilters("", "", completed), sortBy("duration"), page, 3},
+		{"user contains", managerCtx("pa"), []*model.JobFilter{{User: &model.StringInput{Contains: &tag[0]}}}, sortBy("startTime"), page, 2},
+		{"most projects", managerCtx(many[:maxMergedProjects]...), nil, sortBy("startTime"), page, maxMergedProjects + 1},
+		{"too many projects", managerCtx(many...), nil, sortBy("startTime"), page, 0},
+		{"running", managerCtx("pa"), stateFilters("", "", running), sortBy("startTime"), page, 0},
+		{"several states", managerCtx("pa"), stateFilters("", "", completed, schema.JobStateFailed), sortBy("startTime"), page, 0},
+		{"user eq", managerCtx("pa"), stateFilters("u001", "", completed), sortBy("startTime"), page, 0},
+		{"project eq", managerCtx("pa"), stateFilters("", "pa", completed), sortBy("startTime"), page, 0},
+		{"tags", managerCtx("pa"), []*model.JobFilter{{Tags: tag}}, sortBy("startTime"), page, 0},
+		{"ids", managerCtx("pa"), []*model.JobFilter{{DbID: tag}}, sortBy("startTime"), page, 0},
+		{"other sort", managerCtx("pa"), nil, sortBy("numNodes"), page, 0},
+		{"no sort", managerCtx("pa"), nil, nil, page, 0},
+		{"all rows", managerCtx("pa"), nil, sortBy("startTime"), &model.PageRequest{ItemsPerPage: -1}, 0},
+		{"no page", managerCtx("pa"), nil, sortBy("startTime"), nil, 0},
+		{"manager without projects", managerCtx(), nil, sortBy("startTime"), page, 0},
+		{"manager and support", roleCtx("mgr", []string{"manager", "support"}, []string{"pa"}), nil, sortBy("startTime"), page, 0},
+		{"admin", roleCtx("adm", []string{"admin"}, nil), nil, sortBy("startTime"), page, 0},
+		{"user", roleCtx("u001", []string{"user"}, nil), nil, sortBy("startTime"), page, 0},
+	} {
+		q, err := jobListQuery(c.ctx, &FootprintQuery{Filters: c.filters, Order: c.order}, c.page)
+		require.NoError(t, err, c.name)
+		s, _, err := q.ToSql()
+		require.NoError(t, err, c.name)
+		if c.parts == 0 {
+			assert.NotContains(t, s, "UNION ALL", c.name)
+			continue
+		}
+		assert.Equal(t, c.parts-1, strings.Count(s, "UNION ALL"), c.name)
+		assert.Equal(t, c.parts-1, strings.Count(s, "job.hpc_user <> ?"), c.name)
+		assert.NotContains(t, s, " OR ", c.name)
+	}
+}
+
+// partIndex matches a merged part that reads a project's or a user's jobs in
+// sort order (also with a cluster filter).
+var partIndex = regexp.MustCompile(`SEARCH job USING INDEX jobs_(cluster_)?(project|user)_`)
+
+// The merged parts walk a project or user index in sort order, and SQLite merges
+// them, under sampled, full and no statistics. Only a start time range sorted by
+// duration sorts, within the range of each part.
+func TestManagerJobListPlan(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "job.db")
+	migrateTo(t, path, Version)
+	projects := make([]string, maxMergedProjects)
+	for i := range projects {
+		projects[i] = fmt.Sprintf("p%03d", i)
+	}
+	cluster := "c2"
+	last30d := &config.TimeRange{Range: "last30d"}
+	filterSets := map[string][]*model.JobFilter{
+		"no filter":           nil,
+		"completed":           stateFilters("", "", schema.JobStateCompleted),
+		"preempted":           stateFilters("", "", schema.JobStatePreempted),
+		"cluster":             {{Cluster: &model.StringInput{Eq: &cluster}}},
+		"completed, cluster":  {{Cluster: &model.StringInput{Eq: &cluster}}, {State: []schema.JobState{schema.JobStateCompleted}}},
+		"start time":          {{StartTime: last30d}},
+		"completed, start ti": {{StartTime: last30d}, {State: []schema.JobState{schema.JobStateCompleted}}},
+	}
+	for _, regime := range []string{"sampled", "full", "none"} {
+		loadStat1(t, path, regime)
+		for _, k := range []int{1, 3, maxMergedProjects} {
+			for name, filters := range filterSets {
+				for _, field := range []string{"startTime", "duration"} {
+					for _, order := range []model.SortDirectionEnum{model.SortDirectionEnumDesc, model.SortDirectionEnumAsc} {
+						what := fmt.Sprintf("%s, %d projects, %s, %s %s", regime, k, name, field, order)
+						query, args := jobListSQL(t, managerCtx(projects[:k]...), filters,
+							&model.OrderByInput{Field: field, Type: "col", Order: order})
+						require.Equal(t, k, strings.Count(query, "UNION ALL"), what)
+						plan := explain(t, path, query, args)
+						assert.Contains(t, plan, "MERGE (UNION ALL)", what)
+						assert.Len(t, partIndex.FindAllString(plan, -1), k+1, what)
+						assert.Equal(t, k, strings.Count(plan, "jobs_project_")+strings.Count(plan, "jobs_cluster_project_"), what)
+						if !(filters != nil && filters[0].StartTime != nil && field == "duration") {
+							assert.NotContains(t, plan, "USE TEMP B-TREE", what)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// seedManagerJobs inserts 630 jobs with unique start times and durations: users
+// mgr and u1..u6, projects pa, o'q, pb and px, six states, clusters c1 and c2.
+// Every combination of user, project and state occurs, so that the manager of pa
+// and o'q sees jobs of others in them, own jobs in them, and own jobs in pb and
+// px, and does not see the jobs of others in pb and px.
+func seedManagerJobs(t *testing.T, path string) {
+	t.Helper()
+	execSQL(t, path, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 630)
+		INSERT INTO job (job_id, cluster, subcluster, submit_time, start_time, hpc_user, project, duration,
+			walltime, job_state, resources, num_nodes, smt, shared, monitoring_status, energy, footprint)
+		SELECT i, CASE i % 3 WHEN 0 THEN 'c2' ELSE 'c1' END, 'main', 0, 1700000000 + (i * 7907) % 630 * 60,
+			CASE i % 7 WHEN 0 THEN 'mgr' ELSE 'u' || (i % 7) END,
+			CASE i % 5 WHEN 0 THEN 'pa' WHEN 1 THEN 'o''q' WHEN 2 THEN 'pb' WHEN 3 THEN 'px' ELSE 'pa' END,
+			(i * 7919) % 100003, 86400,
+			CASE i % 6 WHEN 0 THEN 'completed' WHEN 1 THEN 'completed' WHEN 2 THEN 'failed' WHEN 3 THEN 'running'
+				WHEN 4 THEN 'preempted' ELSE 'cancelled' END,
+			'[]', 1, 1, 'none', 1, 0, 'null' FROM n`)
+}
+
+func queryIDs(t *testing.T, db *sql.DB, q sq.SelectBuilder) []int64 {
+	t.Helper()
+	s, args, err := q.ToSql()
+	require.NoError(t, err)
+	rows, err := db.Query(s, args...)
+	require.NoError(t, err)
+	defer rows.Close()
+	cols, err := rows.Columns()
+	require.NoError(t, err)
+	ids := []int64{}
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		require.NoError(t, rows.Scan(ptrs...))
+		ids = append(ids, vals[0].(int64))
+	}
+	require.NoError(t, rows.Err())
+	return ids
+}
+
+// The merged job list of a manager returns the jobs of the single query, in the
+// same order, on every page and next-page check. Sort values are unique in the
+// seeded data, so the order is defined.
+func TestManagerJobListEquivalence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "job.db")
+	migrateTo(t, path, Version)
+	seedManagerJobs(t, path)
+	db, err := sql.Open("sqlite3", "file:"+path+"?mode=ro")
+	require.NoError(t, err)
+	defer db.Close()
+
+	var overlap, ownOutside, othersOutside int
+	require.NoError(t, db.QueryRow(`SELECT
+		sum(hpc_user = 'mgr' AND project IN ('pa', 'o''q')),
+		sum(hpc_user = 'mgr' AND project NOT IN ('pa', 'o''q')),
+		sum(hpc_user <> 'mgr' AND project NOT IN ('pa', 'o''q')) FROM job`).Scan(&overlap, &ownOutside, &othersOutside))
+	require.Positive(t, overlap)
+	require.Positive(t, ownOutside)
+	require.Positive(t, othersOutside)
+
+	ctx := managerCtx("pa", "o'q", "pa", "pz")
+	cluster, u1, a := "c2", "u1", "a"
+	from, to := time.Unix(1700000000+10000, 0), time.Unix(1700000000+25000, 0)
+	window := &config.TimeRange{From: &from, To: &to}
+	filterSets := map[string][]*model.JobFilter{
+		"no filter":            nil,
+		"completed":            stateFilters("", "", schema.JobStateCompleted),
+		"preempted":            stateFilters("", "", schema.JobStatePreempted),
+		"failed, cluster":      {{Cluster: &model.StringInput{Eq: &cluster}}, {State: []schema.JobState{schema.JobStateFailed}}},
+		"start time":           {{StartTime: window}},
+		"completed, start ti":  {{StartTime: window}, {State: []schema.JobState{schema.JobStateCompleted}}},
+		"user contains":        {{User: &model.StringInput{Contains: &u1}}},
+		"project contains":     {{Project: &model.StringInput{Contains: &a}}},
+		"cancelled, user cont": {{User: &model.StringInput{Contains: &u1}}, {State: []schema.JobState{schema.JobStateCancelled}}},
+	}
+	checks, rows := 0, 0
+	for name, filters := range filterSets {
+		for _, field := range []string{"startTime", "duration"} {
+			for _, order := range []model.SortDirectionEnum{model.SortDirectionEnumDesc, model.SortDirectionEnumAsc} {
+				fq := &FootprintQuery{Filters: filters, Order: &model.OrderByInput{Field: field, Type: "col", Order: order}}
+				compare := func(page *model.PageRequest) int {
+					what := fmt.Sprintf("%s, %s %s, %d per page, page %d", name, field, order, page.ItemsPerPage, page.Page)
+					require.NotNil(t, mergedManagerProjects(ctx, fq, page), what)
+					merged, err := jobListQuery(ctx, fq, page)
+					require.NoError(t, err, what)
+					single, err := singleJobListQuery(ctx, fq, page)
+					require.NoError(t, err, what)
+					want := queryIDs(t, db, single)
+					assert.Equal(t, want, queryIDs(t, db, merged), what)
+					checks++
+					rows += len(want)
+					return len(want)
+				}
+				for _, perPage := range []int{10, 25} {
+					for p := 1; ; p++ {
+						n := compare(&model.PageRequest{ItemsPerPage: perPage, Page: p})
+						// the next-page check of QueryJobs (schema.resolvers.go)
+						compare(&model.PageRequest{ItemsPerPage: 1, Page: p*perPage + 1})
+						if n == 0 {
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	require.Positive(t, rows)
+	t.Logf("%d pages compared, %d rows", checks, rows)
 }

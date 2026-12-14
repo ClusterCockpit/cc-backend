@@ -223,6 +223,15 @@ For release specific notes visit the [ClusterCockpit Documentation](https://clus
   that state for every page and for the next-page check (1–2.5 s warm, 23–29 s
   cold for a user with 250,000 jobs). Both now take milliseconds; a state that a
   user with 250,000 jobs has rarely or never takes up to 75 ms (1.4 s cold).
+- **Manager job lists**: The job list of a manager with projects (the Jobs
+  view), sorted by start time or duration, with no state filter or one job state
+  other than `running`, now reads each managed project and the manager's own
+  jobs in sort order and merges them. Filtered by one state, it read every job
+  of the projects in that state from the table and sorted them, for every page
+  and for the next-page check; it now stops after the page. The job count is
+  unchanged. Lists with a tag filter, several states, `running`, another sort
+  or more than 32 projects keep the single query. Jobs with equal sort values
+  may come in a different order than before.
 
 ### Bug fixes
 
