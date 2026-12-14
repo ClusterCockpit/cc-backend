@@ -1,0 +1,55 @@
+jobs_arrayjobid_starttime|2000000 2001 1
+jobs_cluster_duration_starttime|2000000 2001 8 1
+jobs_cluster_energy|2000000 2001 2001
+jobs_cluster_jobstate_duration_starttime|2000000 2001 2001 2 1
+jobs_cluster_jobstate_project_stats|2000000 2001 2001 154 1 1 1 1 1
+jobs_cluster_jobstate_starttime_duration|2000000 2001 2001 1 1
+jobs_cluster_jobstate_subcluster_stats|2000000 2001 2001 2001 2 1 1 1 1
+jobs_cluster_jobstate_user_stats|2000000 2001 2001 161 1 1 1 1 1
+jobs_cluster_numacc|2000000 2001 2001
+jobs_cluster_numhwthreads|2000000 2001 2001
+jobs_cluster_numnodes|2000000 2001 2001
+jobs_cluster_partition_duration_starttime|2000000 2001 2001 3 1
+jobs_cluster_partition_jobstate|2000000 2001 2001 2001
+jobs_cluster_partition_project|2000000 2001 2001 2001
+jobs_cluster_partition_shared|2000000 2001 2001 2001
+jobs_cluster_partition_starttime_duration|2000000 2001 2001 1 1
+jobs_cluster_partition_user|2000000 2001 2001 2001
+jobs_cluster_project|2000000 2001 2001
+jobs_cluster_project_starttime_stats|2000000 2001 2001 1 1 1 1 1 1
+jobs_cluster_shared_duration_starttime|2000000 2001 2001 8 1
+jobs_cluster_shared_project|2000000 2001 2001 2001
+jobs_cluster_shared_starttime_duration|2000000 2001 2001 1 1
+jobs_cluster_shared_user|2000000 2001 2001 2001
+jobs_cluster_starttime_duration|2000000 2001 1 1
+jobs_cluster_subcluster|2000000 2001 2001
+jobs_cluster_user|2000000 2001 2001
+jobs_cluster_user_starttime_stats|2000000 2001 2001 1 1 1 1 1 1
+jobs_duration_starttime|2000000 24 1
+jobs_energy_duration|2000000 2001 24
+jobs_energy_starttime|2000000 2001 1
+jobs_jobstate_duration_starttime|2000000 2001 3 1
+jobs_jobstate_project|2000000 2001 2001
+jobs_jobstate_starttime_duration|2000000 2001 1 1
+jobs_jobstate_user|2000000 2001 2001
+jobs_numacc_duration|2000000 2001 24
+jobs_numacc_starttime|2000000 2001 1
+jobs_numhwthreads_duration|2000000 2001 24
+jobs_numhwthreads_starttime|2000000 2001 1
+jobs_numnodes_duration|2000000 2001 6
+jobs_numnodes_starttime|2000000 2001 1
+jobs_project_duration_starttime|2000000 2001 2 1
+jobs_project_starttime_duration|2000000 2001 1 1
+jobs_project_user|2000000 2001 2001
+jobs_running_project_stats|1208 403 2 2 2 2 1 1
+jobs_running_subcluster_stats|1208 403 403 101 101 101 1 1
+jobs_running_user_stats|1208 403 2 2 2 2 1 1
+jobs_shared_duration_starttime|2000000 2001 24 1
+jobs_shared_project|2000000 2001 2001
+jobs_shared_starttime_duration|2000000 2001 1 1
+jobs_shared_user|2000000 2001 2001
+jobs_starttime|2000000 1
+jobs_starttime_duration|2000000 1 1
+jobs_user_duration_starttime|2000000 2001 2 1
+jobs_user_starttime_stats|2000000 2001 1 1 1 1 1 1 1 1 1
+sqlite_autoindex_job_1|2000000 1 1 1

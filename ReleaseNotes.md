@@ -214,6 +214,15 @@ For release specific notes visit the [ClusterCockpit Documentation](https://clus
   update of running jobs became 2–4 % slower. The migration ends with a full
   `ANALYZE job` instead of `PRAGMA optimize`, which would have replaced existing
   statistics by sampled ones.
+- **State-filtered job lists**: A job list of one user or one project (the user
+  page, a user's own jobs, a project filter) filtered by one job state other
+  than `running` and sorted by start time or duration now walks that user's or
+  project's index in sort order instead of a job state index. Depending on the
+  planner statistics, the state index either scanned other users' jobs (13 s
+  cold in our tests for a user with 134 jobs) or sorted all of a user's jobs in
+  that state for every page and for the next-page check (1–2.5 s warm, 23–29 s
+  cold for a user with 250,000 jobs). Both now take milliseconds; a state that a
+  user with 250,000 jobs has rarely or never takes up to 75 ms (1.4 s cold).
 
 ### Bug fixes
 

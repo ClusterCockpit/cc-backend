@@ -72,9 +72,24 @@ func (r *JobRepository) QueryJobsRouted(
 		return r.queryJobsByIDs(ctx, fq, page)
 	}
 
+	query, err := jobListQuery(ctx, fq, page)
+	if err != nil {
+		return nil, err
+	}
+
+	jobs, err := r.scanJobs(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	fq.applyLive(jobs)
+	return jobs, nil
+}
+
+// jobListQuery builds the SELECT of QueryJobsRouted.
+func jobListQuery(ctx context.Context, fq *FootprintQuery, page *model.PageRequest) (sq.SelectBuilder, error) {
 	query, qerr := SecurityCheck(ctx, sq.Select(jobColumns...).From("job"))
 	if qerr != nil {
-		return nil, qerr
+		return query, qerr
 	}
 
 	if order := fq.Order; order != nil {
@@ -86,7 +101,7 @@ func (r *JobRepository) QueryJobsRouted(
 			case model.SortDirectionEnumDesc:
 				query = query.OrderBy(fmt.Sprintf("job.%s DESC", field))
 			default:
-				return nil, errors.New("invalid sorting order for column")
+				return query, errors.New("invalid sorting order for column")
 			}
 		} else {
 			// Order by footprint JSON field values
@@ -97,7 +112,7 @@ func (r *JobRepository) QueryJobsRouted(
 			case model.SortDirectionEnumDesc:
 				query = query.OrderBy(fmt.Sprintf("JSON_EXTRACT(footprint, \"$.%s\") DESC", field))
 			default:
-				return nil, errors.New("invalid sorting order for footprint")
+				return query, errors.New("invalid sorting order for footprint")
 			}
 		}
 	}
@@ -105,21 +120,16 @@ func (r *JobRepository) QueryJobsRouted(
 	if page != nil && page.ItemsPerPage != -1 {
 		offset, limit, err := pageBounds(page)
 		if err != nil {
-			return nil, err
+			return query, err
 		}
 		query = query.Offset(offset).Limit(limit)
 	}
 
+	stateHint := orderedByUserIndex(fq.Order) && pinsUserOrProject(ctx, fq.Filters)
 	for _, f := range fq.Filters {
-		query = BuildWhereClause(f, query)
+		query = buildWhereClause(f, query, stateHint)
 	}
-
-	jobs, err := r.scanJobs(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	fq.applyLive(jobs)
-	return jobs, nil
+	return query, nil
 }
 
 // pageBounds converts a page request into an SQL offset and limit.
@@ -297,6 +307,55 @@ func SecurityCheck(ctx context.Context, query sq.SelectBuilder) (sq.SelectBuilde
 // time ranges, resource usage, tags, and JSON field searches in meta_data,
 // footprint, and resources columns.
 func BuildWhereClause(filter *model.JobFilter, query sq.SelectBuilder) sq.SelectBuilder {
+	return buildWhereClause(filter, query, false)
+}
+
+// orderedByUserIndex reports whether a job list is sorted by a column that the
+// user and project indexes hold right after hpc_user or project: start_time or
+// duration. Other sorts need a sort step anyway.
+func orderedByUserIndex(order *model.OrderByInput) bool {
+	if order == nil || order.Type != "col" {
+		return false
+	}
+	f := toSnakeCase(order.Field)
+	return f == "start_time" || f == "duration"
+}
+
+// pinsUserOrProject reports whether a job query is limited to one user or one
+// project by equality: a user or project eq filter, or the security predicate of
+// the user role (and of a manager without projects). The role cases follow
+// SecurityCheckWithUser.
+func pinsUserOrProject(ctx context.Context, filters []*model.JobFilter) bool {
+	for _, f := range filters {
+		if f != nil && (f.User != nil && f.User.Eq != nil || f.Project != nil && f.Project.Eq != nil) {
+			return true
+		}
+	}
+	user := GetUserFromContext(ctx)
+	switch {
+	case user == nil:
+		return false
+	case len(user.Roles) == 1 && user.HasRole(schema.RoleAPI):
+		return false
+	case user.HasAnyRole([]schema.Role{schema.RoleAdmin, schema.RoleSupport}):
+		return false
+	case user.HasRole(schema.RoleManager):
+		return len(user.Projects) == 0
+	default:
+		return user.HasRole(schema.RoleUser)
+	}
+}
+
+// buildWhereClause is BuildWhereClause. With stateHint, a single state other than
+// running is written as +job.job_state, which no index can use. The planner only
+// knows average rows per value: with sampled statistics a user looks as selective
+// as a job state, so a sorted list of one user walks a job_state index through
+// everyone's jobs; with full statistics a (job_state, hpc_user) lookup looks
+// cheapest, which sorts all of a heavy user's jobs in that state. Without the
+// state index, a sorted list of one user or project walks that user's or
+// project's index in sort order and stops at the end of the page. running keeps
+// its literal term, which the partial indexes need.
+func buildWhereClause(filter *model.JobFilter, query sq.SelectBuilder, stateHint bool) sq.SelectBuilder {
 	// Primary Key
 	if filter.DbID != nil {
 		query = buildDbIDCondition(filter.DbID, query)
@@ -316,7 +375,11 @@ func BuildWhereClause(filter *model.JobFilter, query sq.SelectBuilder) sq.Select
 			// Inline literal value so SQLite can match partial indexes (WHERE job_state = 'running').
 			// Safe: values come from validated GraphQL enum (model.JobState).
 			singleStat := string(filter.State[0])
-			query = query.Where(fmt.Sprintf("job.job_state = '%s'", singleStat))
+			col := "job.job_state"
+			if stateHint && filter.State[0] != schema.JobStateRunning {
+				col = "+job.job_state"
+			}
+			query = query.Where(fmt.Sprintf("%s = '%s'", col, singleStat))
 		} else {
 			states := make([]string, len(filter.State))
 			for i, val := range filter.State {
